@@ -19,6 +19,13 @@ from __future__ import annotations
 # Column <-> Chunk field mapping (app/chunking/base.py):
 #   chunk_id             <- Chunk.chunk_id
 #   doc_type             <- Chunk.doc_type
+#   org_id               <- NOT a Chunk field. The owning organization;
+#                           callers supply it directly at insert time.
+#                           Placed right after the identity columns
+#                           (chunk_id, doc_type) since it, like document_id
+#                           below, identifies ownership before content.
+#   document_id          <- NOT a Chunk field. The FK to the owning
+#                           `documents` row; callers supply it directly.
 #   chunk_text           <- Chunk.text (renamed from the dataclass's `text`
 #                           to avoid a column literally named `text` reading
 #                           ambiguously next to Postgres's `text` type)
@@ -49,6 +56,8 @@ from __future__ import annotations
 CHUNK_COLUMNS: tuple[str, ...] = (
     "chunk_id",
     "doc_type",
+    "org_id",
+    "document_id",
     "chunk_text",
     "content_hash",
     "section_label",

@@ -76,8 +76,8 @@ def test_pending_detects_unapplied_migration(mconn):
 
 def test_report_is_read_only_summary(mconn):
     lines = migrate.report(mconn)
-    assert any(line.startswith("chunks:") for line in lines)
-    assert any(line.startswith("document_uploads:") for line in lines)
+    assert any(line.startswith("chunks:") and "does not exist" not in line for line in lines)
+    assert any(line.startswith("documents:") and "does not exist" not in line for line in lines)
 
 
 @pytest.fixture
@@ -140,20 +140,42 @@ def test_every_table_grants_runtime_role_row_access(mconn):
             assert granted == expected, f"{table}: app_runtime has {sorted(granted)}, expected {sorted(expected)}"
 
 
-def test_runtime_role_can_use_rows_but_not_change_schema(runtime):
+def test_runtime_role_can_use_rows_but_not_change_schema(mconn, runtime):
+    # documents.org_id is a required FK (migration 0007, Phase C layer C1):
+    # a real organizations row is needed before app_runtime can insert a
+    # document row at all. Created via the privileged role with a named
+    # system job, same pattern as tests/db/test_org_scoped_vault.py.
+    from tests.conftest import as_system_job
+
+    tag = secrets.token_hex(8)
+    admin = as_system_job(mconn, "test_runtime_role_can_use_rows_but_not_change_schema setup")
+    with admin.cursor() as cur:
+        cur.execute(
+            "INSERT INTO users (cognito_sub, email) VALUES (%s, %s) RETURNING user_id",
+            (f"sub-runtime-{tag}", f"runtime-{tag}@example.org"),
+        )
+        user_id = cur.fetchone()[0]
+        cur.execute("SELECT set_config('app.user_id', %s, false)", (str(user_id),))
+        cur.execute(
+            "INSERT INTO organizations (legal_name) VALUES (%s) RETURNING org_id",
+            (f"Runtime Test Org {tag}",),
+        )
+        org_id = cur.fetchone()[0]
+    admin.commit()
+
     try:
         with runtime.cursor() as cur:
             cur.execute("SELECT count(*) FROM chunks")
             cur.execute(
-                "INSERT INTO document_uploads (file_hash, original_filename, content_type, status, uploaded_at) "
-                "VALUES (%s, 'x.txt', 'text/plain', 'processing', now())",
-                ("test-runtime-role-" + secrets.token_hex(8),),
+                "INSERT INTO documents (org_id, file_hash, original_filename, content_type, status, uploaded_at) "
+                "VALUES (%s, %s, 'x.txt', 'text/plain', 'processing', now())",
+                (org_id, "test-runtime-role-" + secrets.token_hex(8)),
             )
         runtime.rollback()
         for ddl in (
             "CREATE TABLE runtime_should_not_create (id int)",
             "ALTER TABLE chunks ADD COLUMN runtime_should_not_add int",
-            "DROP TABLE document_uploads",
+            "DROP TABLE documents",
             "INSERT INTO schema_migrations (version, checksum) VALUES ('x', 'y')",
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -162,6 +184,12 @@ def test_runtime_role_can_use_rows_but_not_change_schema(runtime):
             runtime.rollback()
     finally:
         runtime.close()
+        with admin.cursor() as cur:
+            cur.execute("DELETE FROM documents WHERE org_id = %s", (org_id,))
+            cur.execute("DELETE FROM audit_log WHERE org_id = %s OR actor_user_id = %s", (org_id, user_id))
+            cur.execute("DELETE FROM organizations WHERE org_id = %s", (org_id,))
+            cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
+        admin.commit()
 
 
 def test_checksum_ignores_crlf_vs_lf(tmp_path):
