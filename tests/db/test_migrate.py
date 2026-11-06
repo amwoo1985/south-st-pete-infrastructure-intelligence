@@ -141,10 +141,17 @@ def test_every_table_grants_runtime_role_row_access(mconn):
 
 
 def test_runtime_role_can_use_rows_but_not_change_schema(mconn, runtime):
-    # documents.org_id is a required FK (migration 0007, Phase C layer C1):
-    # a real organizations row is needed before app_runtime can insert a
-    # document row at all. Created via the privileged role with a named
-    # system job, same pattern as tests/db/test_org_scoped_vault.py.
+    # documents.org_id is a required FK (migration 0007, Phase C layer C1),
+    # and migration 0008 (layer C2) now also enables RLS on documents/chunks
+    # keyed on app_is_member(org_id, actor, ARRAY['org_admin']). This test's
+    # point is role-level GRANT privileges (INSERT/UPDATE/DELETE exist at
+    # all, vs. DDL being refused) — a DIFFERENT thing from RLS row
+    # visibility, but a real INSERT now has to satisfy both at once. So
+    # `runtime` acts as a real org_admin of a real org (membership inserted
+    # directly via the privileged role's system-job bypass, migration 0005:
+    # "recovery/bootstrap via the privileged CLI" — no invitation needed),
+    # not an unidentified connection. The DDL-denial checks below are
+    # unaffected either way: RLS never gates DDL statements.
     from tests.conftest import as_system_job
 
     tag = secrets.token_hex(8)
@@ -155,16 +162,33 @@ def test_runtime_role_can_use_rows_but_not_change_schema(mconn, runtime):
             (f"sub-runtime-{tag}", f"runtime-{tag}@example.org"),
         )
         user_id = cur.fetchone()[0]
+        # A second, distinct person to act as the grantor below —
+        # org_memberships' own CHECK (granted_by <> user_id) refuses a
+        # self-grant even on the privileged path, so granting user_id its
+        # org_admin membership needs an actor who isn't user_id itself.
+        cur.execute(
+            "INSERT INTO users (cognito_sub, email) VALUES (%s, %s) RETURNING user_id",
+            (f"sub-granter-{tag}", f"granter-{tag}@example.org"),
+        )
+        granter_id = cur.fetchone()[0]
         cur.execute("SELECT set_config('app.user_id', %s, false)", (str(user_id),))
         cur.execute(
             "INSERT INTO organizations (legal_name) VALUES (%s) RETURNING org_id",
             (f"Runtime Test Org {tag}",),
         )
         org_id = cur.fetchone()[0]
+        cur.execute("SELECT set_config('app.user_id', %s, false)", (str(granter_id),))
+        cur.execute(
+            "INSERT INTO org_memberships (org_id, user_id, role) VALUES (%s, %s, 'org_admin')",
+            (org_id, user_id),
+        )
     admin.commit()
 
     try:
         with runtime.cursor() as cur:
+            # Identify `runtime` as that org_admin before touching
+            # documents/chunks — C2's RLS WITH CHECK requires it.
+            cur.execute("SELECT set_config('app.user_id', %s, false)", (str(user_id),))
             cur.execute("SELECT count(*) FROM chunks")
             cur.execute(
                 "INSERT INTO documents (org_id, file_hash, original_filename, content_type, status, uploaded_at) "
@@ -186,9 +210,13 @@ def test_runtime_role_can_use_rows_but_not_change_schema(mconn, runtime):
         runtime.close()
         with admin.cursor() as cur:
             cur.execute("DELETE FROM documents WHERE org_id = %s", (org_id,))
-            cur.execute("DELETE FROM audit_log WHERE org_id = %s OR actor_user_id = %s", (org_id, user_id))
+            cur.execute(
+                "DELETE FROM audit_log WHERE org_id = %s OR actor_user_id IN (%s, %s)",
+                (org_id, user_id, granter_id),
+            )
+            cur.execute("DELETE FROM org_memberships WHERE org_id = %s", (org_id,))
             cur.execute("DELETE FROM organizations WHERE org_id = %s", (org_id,))
-            cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
+            cur.execute("DELETE FROM users WHERE user_id IN (%s, %s)", (user_id, granter_id))
         admin.commit()
 
 
