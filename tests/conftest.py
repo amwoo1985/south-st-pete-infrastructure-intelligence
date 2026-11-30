@@ -92,6 +92,37 @@ class Tenant:
             cur.execute("SELECT set_config('app.user_id', '', false)")
         self._admin.commit()
 
+    def add_user(self, *, platform_admin: bool = False) -> Principal:
+        """A real, enabled user with NO membership in any org (e.g. a
+        platform admin). Removed at teardown."""
+        tag = secrets.token_hex(6)
+        sub, email = f"sub-vault-user-{tag}", f"vault-user-{tag}@example.org"
+        with self._admin.cursor() as cur:
+            cur.execute("SELECT set_config('app.user_id', %s, false)", (str(self.principal.user_id),))
+            cur.execute(
+                "INSERT INTO users (cognito_sub, email, is_platform_admin) VALUES (%s, %s, %s) RETURNING user_id",
+                (sub, email, platform_admin),
+            )
+            user_id = cur.fetchone()[0]
+            cur.execute("SELECT set_config('app.user_id', '', false)")
+        self._admin.commit()
+        self._extra_users.append(user_id)
+        return Principal(
+            user_id=user_id, cognito_sub=sub, email=email, display_name=None, is_platform_admin=platform_admin
+        )
+
+    def grant_support(self, support: Principal) -> None:
+        """An active consented support-access grant on this org, created by
+        this org's own org_admin acting for real (the grant trigger has no
+        privileged path for INSERT)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO support_access_grants (org_id, support_user_id, reason, expires_at) "
+                "VALUES (%s, %s, 'leak test', now() + interval '3 days')",
+                (self.org_id, support.user_id),
+            )
+        self.conn.commit()
+
     def add_member(self, role: str) -> Principal:
         """Adds another real, active member of this org in `role` (granted
         by this tenant's org_admin), for tests that need a legitimate
@@ -218,6 +249,11 @@ def make_tenant(label: str = "vault"):
             with admin.cursor() as cur:
                 cur.execute("DELETE FROM chunks WHERE org_id = %s", (created_org,))
                 cur.execute("DELETE FROM documents WHERE org_id = %s", (created_org,))
+                cur.execute(
+                    "DELETE FROM support_access_grants WHERE org_id = %s OR support_user_id = ANY(%s) "
+                    "OR consented_by = ANY(%s) OR revoked_by = ANY(%s)",
+                    (created_org, users, users, users),
+                )
                 # A user here may also hold a membership in another test org
                 # (Tenant.grant), which would otherwise block deleting them.
                 cur.execute(

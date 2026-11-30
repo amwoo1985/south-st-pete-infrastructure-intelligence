@@ -2266,3 +2266,27 @@ Decision (Phase C layer C5): `upload_document()`'s lock key is `hashtextextended
 - **Tests** observe the lock wait itself in `pg_locks`, not wall-clock timing. Org B's identical upload never waits while org A holds its lock, and a same-org duplicate always does. Mutation-checked both ways.
 Why: §2/§15's named leak — "two orgs uploading the same bytes would serialize on each other, which leaks through timing that the other org already has that file."
 Date: 2026-11-29
+
+## #186 — Phase C leak acceptance: two layers per identity, plus structural guards against a future unguarded vault path
+
+Decision (Phase C layer C6): `tests/api/test_vault_leaks.py` is Phase C's acceptance suite. Every identity acts through a real `app_runtime` login, so every case exercises both the route guard and RLS. The local superuser connection bypasses RLS (#183), so it is never used for these checks.
+- **Covered there:**
+  - Org B asking org A's exact question gets `not_in_corpus`. B's pool has no A rows at the SQL level, even when B names A's org_id, and the model is never called.
+  - Identical bytes from two orgs make two independent document/chunk sets, and each org pays for its own embeddings.
+  - A person who administers both orgs, uploading A's already-completed bytes to B, gets a fresh 202 for B, never a replay of A's document. The C6 review found this case missing: rewriting the upload pre-check to `org_id = %s OR true` left the suite green.
+  - Seven identities reach nothing: the four non-admin roles, an active support grant, a platform admin with no membership or grant, and another org's admin. Each gets a 403 on every vault route; on direct `app_runtime` SQL, zero rows, an INSERT refused with the row-level-security error specifically, and zero-row UPDATE/DELETE. Each case first proves its identity really exists and that the seed is visible to the real org_admin.
+- **Structural guards:**
+  - Every `/orgs/{org_id}/...` route outside the admin/invitation modules must depend on `require_org_admin`. A new vault route, such as a future export, fails the suite until it is guarded, whatever module it lives in.
+  - The admin/invitation modules may not import retrieval, the embedding pipeline, chunking or the vault route modules.
+  - SQL touching `documents`/`chunks` may appear only in an explicit, commented allow-list of modules (docstrings excluded).
+- **Covered elsewhere** (verified by the review):
+  - /sources 404 across orgs, including for a dual-org admin (test_sources.py)
+  - the background upload committing under RLS (test_documents.py)
+  - no cross-org lock wait (test_documents.py, #185)
+  - an unidentified connection seeing nothing (test_vault_rls.py)
+- **Not covered:**
+  - §3.3's "an expired assignment loses access" (assignments arrive in Phase D)
+  - exports (none exist; the route-inventory guard is what protects them)
+  - log output was not audited for other orgs' content
+Why: §15 makes C6 Phase C's acceptance gate, and CLAUDE.md bars real partner documents on a deployed instance until it has shipped. The structural guards exist because the most likely future leak is a new route nobody remembered to guard.
+Date: 2026-11-30
