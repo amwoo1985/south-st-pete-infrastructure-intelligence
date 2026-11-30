@@ -49,6 +49,50 @@ def scratch_db_env(monkeypatch):
         admin.close()
 
 
+@pytest.mark.parametrize("table", ["document_uploads", "chunks"])
+def test_migration_0007_refuses_to_run_over_existing_rows(scratch_db_env, table):
+    # Whole-branch review M2 / DECISIONS #188: a pre-0007 row has no org to
+    # assign, so 0007 must stop, not silently delete it (#161: nothing is
+    # deleted), and leave the database exactly as it was.
+    all_migrations = migrate.load_migrations()
+    through_0006 = [m for m in all_migrations if m.version <= "0006_org_invitations"]
+    through_0007 = [m for m in all_migrations if m.version <= "0007_org_scoped_vault"]
+    conn = get_migration_connection()
+    try:
+        migrate.up(conn, through_0006)
+        with conn.cursor() as cur:
+            if table == "document_uploads":
+                cur.execute(
+                    "INSERT INTO document_uploads (file_hash, original_filename, content_type, status, uploaded_at) "
+                    "VALUES ('h', 'f.txt', 'text/plain', 'completed', now())"
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO chunks (chunk_id, doc_type, chunk_text, content_hash, source_url, retrieval_timestamp) "
+                    "VALUES ('c', 'uploaded_document', 't', 'h', 'upload://h', now())"
+                )
+        conn.commit()
+
+        expected = (
+            r"0007 refuses to run: chunks has 0 row\(s\), document_uploads has 1 row\(s\)"
+            if table == "document_uploads"
+            else r"0007 refuses to run: chunks has 1 row\(s\), document_uploads has 0 row\(s\)"
+        )
+        with pytest.raises(migrate.MigrationError, match=expected):
+            migrate.up(conn, through_0007)
+
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT count(*) FROM {table}")
+            assert cur.fetchone()[0] == 1, "the row must survive"
+            cur.execute("SELECT to_regclass('public.document_uploads'), to_regclass('public.documents')")
+            assert cur.fetchone() == ("document_uploads", None), "0007 must have rolled back entirely"
+            cur.execute("SELECT count(*) FROM schema_migrations WHERE version = '0007_org_scoped_vault'")
+            assert cur.fetchone()[0] == 0
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 def test_migration_0007_applies_cleanly_on_top_of_0006(scratch_db_env):
     all_migrations = migrate.load_migrations()
     through_0006 = [m for m in all_migrations if m.version <= "0006_org_invitations"]

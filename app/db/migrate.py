@@ -210,6 +210,9 @@ def report(conn: psycopg.Connection) -> list[str]:
         for schema, table in (
             ("public", "chunks"),
             ("public", "documents"),
+            # Pre-0007 name of documents: 0007 refuses to run while this
+            # holds rows (DECISIONS #188), so report shows it up front.
+            ("public", "document_uploads"),
             ("public", "crawl_runs"),
             ("public", "granicus_transcription_jobs"),
             ("archive", "civic_chunks"),

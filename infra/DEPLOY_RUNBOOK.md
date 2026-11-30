@@ -93,6 +93,8 @@ Then **stop the rehearsal task at once** (it reuses the live token and would ans
    bash infra/run_migration.sh up
    ```
    `up` applies 0004, 0005 and 0006 as the database owner and prints the log. If it fails with a lock timeout, the live api held a lock: wait a minute and run it again.
+
+   **Phase C (0007-0009), when it rolls out:** 0007 refuses to run if `document_uploads` or `chunks` hold any row. Those rows predate orgs and have no org to assign, so 0007 stops and changes nothing rather than deleting them (DECISIONS #188). If `up` fails with "0007 refuses to run", stop: the rows need an explicit decision from Amber (assign them an org, or archive them) before anyone re-runs it. Check `report` before the snapshot, so you know up front: the `public.document_uploads` and `public.chunks` lines must both say 0 rows (`archive.document_uploads` is the old archived corpus and doesn't count). 0007 locks both tables first, so a lock timeout there means the live api was mid-upload: wait and run it again, same as above.
 4. Update the service, then wait for it to settle:
    ```
    aws ecs update-service --cluster south-st-pete-dev --service south-st-pete-api --task-definition south-st-pete-api:<new revision>

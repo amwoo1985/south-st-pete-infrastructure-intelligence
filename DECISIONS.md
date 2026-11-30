@@ -2301,3 +2301,13 @@ Settles open question 1 from #183. `query.search.chunk_ids` is now every chunk t
 - The cited set isn't stored separately; the caller's response carries it, and it's always a subset of the retrieved set.
 Why: the audit's job is to record what org content left the database. The cited set under-records it: a search that read ten chunks and cited one sent all ten to the model provider.
 Date: 2026-11-30
+
+## #188 — Migration 0007 refuses to run over existing vault rows instead of deleting them
+
+0007 used to start with bare `DELETE FROM chunks; DELETE FROM document_uploads;`, on the assumption that both tables held only local test fixtures. That was true in prod on 2026-10-19 (#161), but prod kept accepting uploads on the shared-key route afterward, and nobody can check the current state while AWS is suspended (#180). Now 0007 counts both tables first. If either holds a row, it raises, and the runner rolls the whole migration back with nothing changed.
+- **Why not backfill:** a pre-0007 row has no org to assign, and guessing one would be a cross-org leak of its own.
+- **Why not archive automatically:** whether those rows are kept, assigned or archived is Amber's call (#161: "nothing is deleted"), not something a migration should decide silently.
+- **Editing an applied migration:** 0007 has never run on prod. Locally, the dev database's stored checksum for 0007 was updated once to match. A dev database that applied the old 0007 needs the same one-time update.
+- The runbook's Phase C note says to check `report`'s counts before migrating.
+Why: whole-branch review M2. A migration that silently destroys rows a customer paid to upload is the one failure a snapshot is the only defence against.
+Date: 2026-11-30

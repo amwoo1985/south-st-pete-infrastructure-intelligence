@@ -6,18 +6,40 @@
 -- migration causes on its own; see the commit/PR notes for exactly which
 -- existing tests go red until they land.
 --
--- Both tables hold only local test fixtures — 0003 already moved the real
--- civic-records corpus into a schema app_runtime can't reach, so there is
--- no real data here to preserve or backfill, and the two DELETEs below are
--- wiped before the rename and the new NOT NULL/FK columns are added.
--- (chunks has no FK to document_uploads before this migration — the two
--- tables are independent until the FK below creates one — so there is no
--- ordering requirement between the two deletes; chunks is deleted first
--- simply because it will reference documents.document_id once this
--- migration finishes.)
+-- Expected state: both tables EMPTY. 0003 moved the real civic-records
+-- corpus into a schema app_runtime can't reach, and the #161 rollout
+-- recorded 0 rows in prod on 2026-10-19 — but prod kept accepting uploads
+-- on the shared-key route after that, and existing rows have no org to
+-- backfill from. So this migration does NOT delete anything (#161:
+-- nothing is deleted): if either table holds a row, it raises and the
+-- runner rolls the whole migration back, untouched. Deal with those rows
+-- first (assign them an org, or move them to `archive` the way 0003 did),
+-- by an explicit decision, then re-run. (Whole-branch review M2;
+-- DECISIONS #188.) Locally, tests/conftest.py's fixtures clean up after
+-- themselves, so a dev database reaches this point empty.
+--
+-- Locked first so no upload can commit between the count and the ALTERs
+-- below (the old api stays live during `up`); this waits at most the
+-- runner's lock_timeout, then fails with nothing changed.
 
-DELETE FROM chunks;
-DELETE FROM document_uploads;
+LOCK TABLE chunks, document_uploads IN ACCESS EXCLUSIVE MODE;
+
+DO $$
+DECLARE
+    n_chunks BIGINT;
+    n_uploads BIGINT;
+BEGIN
+    SELECT count(*) INTO n_chunks FROM chunks;
+    SELECT count(*) INTO n_uploads FROM document_uploads;
+    IF n_chunks > 0 OR n_uploads > 0 THEN
+        RAISE EXCEPTION
+            '0007 refuses to run: chunks has % row(s), document_uploads has % row(s). '
+            'They have no org to assign and would be lost. Nothing was changed; '
+            'resolve those rows by an explicit decision first (DECISIONS #188).',
+            n_chunks, n_uploads;
+    END IF;
+END
+$$;
 
 -- ---------------------------------------------------------------------------
 -- document_uploads -> documents: one row per ORG's uploaded file, not one
@@ -36,7 +58,7 @@ ALTER TABLE document_uploads RENAME TO documents;
 -- not rename constraints when the owning table is renamed.
 ALTER TABLE documents DROP CONSTRAINT document_uploads_pkey;
 
--- The table is empty (the DELETE above), so adding a NOT NULL column with
+-- The table is empty (the guard above), so adding a NOT NULL column with
 -- no default is safe here — there is nothing to backfill.
 ALTER TABLE documents ADD COLUMN document_id UUID NOT NULL DEFAULT gen_random_uuid();
 ALTER TABLE documents ADD PRIMARY KEY (document_id);
@@ -55,7 +77,7 @@ ALTER TABLE documents ADD CONSTRAINT documents_org_id_file_hash_key UNIQUE (org_
 -- ---------------------------------------------------------------------------
 -- chunks gains the same org scoping, plus a real FK to the document it
 -- came from (chunks had no document_id of any kind before this). The
--- table is empty (the DELETE above), so these NOT NULL columns need no
+-- table is empty (the guard above), so these NOT NULL columns need no
 -- backfill either.
 -- ---------------------------------------------------------------------------
 
