@@ -6,7 +6,7 @@ For whoever is running this next, with no one to ask. Do the steps in order. Ste
 
 - The `south-st-pete-api` service runs task definition `:7`, image `1c3a804` (the Phase A build, DECISIONS #161/#167), against the encrypted RDS instance `applied-db`.
 - The database schema is at migration **0003**. This release applies **0004** (users), **0005** (organizations, memberships, support access, audit log) and **0006** (invitations).
-- This release also adds the Cloudflare Tunnel (DECISIONS #177, #178): `https://app.getapplied.org` reaches the api through a `cloudflared` container in the api task, and step 5b then closes the api's inbound firewall. The tunnel gives HTTPS and a stable hostname, but the browser sign-in pages are still B5, so nobody can sign in from a browser yet (DECISIONS #162), and so after this release the deployed instance cannot upload or query. That is expected (DECISIONS #169). No real partner documents go on it until Phase C.
+- This release also adds the Cloudflare Tunnel (DECISIONS #177, #178): `https://app.getapplied.org` reaches the api through a `cloudflared` container in the api task, and step 5b then closes the api's inbound firewall. The tunnel gives HTTPS and a stable hostname, but the browser sign-in pages are still B5, so nobody can sign in from a browser yet (DECISIONS #162), and so after this release the deployed instance cannot upload or query. That is expected (DECISIONS #169). No real partner documents go on it until Phase C is deployed on it (DECISIONS #189).
 
 ## Before you start
 
@@ -103,7 +103,7 @@ Then **stop the rehearsal task at once** (it reuses the live token and would ans
    The new api task has two containers. If it never becomes stable, read the `cloudflared` log stream first (bad secret ARN or role policy are the usual causes). The old task keeps running meanwhile, and the firewall is still open.
 5. Check through the tunnel. Do not start until `aws ecs wait services-stable` has returned **and** the new task shows RUNNING with both containers (`south-st-pete-api` and `cloudflared`):
    - `curl -sS https://app.getapplied.org/health` answers `{"status":"ok","db":"ok"}`.
-   - `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://app.getapplied.org/query -H 'content-type: application/json' -d '{"question":"x"}'` prints 401 (no token). Any other code, including a Cloudflare challenge page, is a failure to investigate (how Cloudflare treats curl here is unverified).
+   - `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://app.getapplied.org/query -H 'content-type: application/json' -d '{"question":"x"}'` prints 401 (no token). Any other code, including a Cloudflare challenge page, is a failure to investigate (how Cloudflare treats curl here is unverified). On a Phase C build there is no `/query` (it answers 405); test `POST https://app.getapplied.org/orgs/00000000-0000-0000-0000-000000000000/query` instead, which must also print 401 (checked locally: auth runs before the org check).
    - CloudWatch log group `/ecs/south-st-pete-app` has streams with prefix `api` (started, no `MigrationError`) and `cloudflared` (registered connections, **no `eyJ` text**).
    - The firewall is still open at this point, so if the sidecar misbehaves the api is still reachable at its task IP (find it through the task's network interface; it changes on every restart) and nothing is lost.
 

@@ -2223,7 +2223,7 @@ Decision (Amber, 2026-11-05, answering the three questions raised when Phase C's
   - HIGH: §3.2's pgvector/HNSW post-filter recall caveat was also UNVERIFIED and C4 proceeded as settled. Can't be resolved on paper — turned into an explicit blocking sub-task of C4 (measured recall test against a real multi-org local corpus before C4 is considered done; §3.2's own fallback — btree `org_id` index + exact scan — if recall doesn't hold).
   - HIGH: the background-task upload path (`_process_upload_background` in `app/api/documents.py`) opens its own DB connection and never sets `app.user_id` — under C2's RLS this breaks the real embedding-write path outright (every INSERT rejected, no actor). Fixed in the design: the route captures the already-verified `org_admin` principal and `org_id` at schedule time and threads both into the background task, which calls `set_acting_user` on its own connection before any write.
   - HIGH: the plan had zero audit coverage for vault access, contradicting §6's own stated reason for building the audit infra in B3. Added `doc.upload`/`doc.view`/`query.search` `audit_write()` calls with named JSON payloads (query text itself deliberately excluded from the payload — a question may contain draft content, and org_id + chunk_ids + not_in_corpus is enough to reconstruct what happened without storing the raw text).
-  - MED/LOW: added an explicit cross-phase column/state precondition table, and specified migration 0007's wipe order (`chunks` deleted before `document_uploads`, both before the rename and the new NOT NULL/FK constraints are added) — low risk since both tables hold only test fixtures locally.
+  - MED/LOW: added an explicit cross-phase column/state precondition table, and specified migration 0007's wipe order (`chunks` deleted before `document_uploads`, both before the rename and the new NOT NULL/FK constraints are added) — low risk since both tables hold only test fixtures locally. *(Superseded by #188: 0007 now refuses to run over existing rows instead of deleting them.)*
 Why: the three product-policy answers needed to exist before the RLS predicate or the route guard were written, not after (#1 and #3 both change the actual predicate text); the review pass is the project's standing rule for any multi-layer phase design, done now specifically because skipping it is what let five HIGH-severity implementation bugs through on a prior project at the same stage.
 Date: 2026-11-05
 
@@ -2240,7 +2240,7 @@ Decision (Phase C layer C3, built and reviewed in commit 2162739):
 - **Audit rows.** `doc.upload` is written on every upload, including the already-completed short-circuit. `doc.view` is written on a successful `/sources` read only. `query.search` is written for every search past the org check, failed ones included, with an added `outcome` field: `answered`, `ungrounded`, or the refusal's HTTP status. A failure after retrieval has still read org content and may have sent it to OpenAI. `query.search.chunk_ids` holds the ids actually returned to the caller. The question text is never in an audit payload. Audit writes fail closed: no content leaves without its row.
 - **Test identity.** Locally, `get_connection()` logs in as the compose superuser (`cba_dev`: superuser, BYPASSRLS, member of `app_privileged`), so nothing run through it is under RLS. Before C3, tests that said they ran "under RLS" didn't. `tests/conftest.py`'s `tenant`/`make_tenant` logs in as real `app_runtime`, and the API route tests use that login per request. Any future test meant to prove RLS has to use it too. (Deployed, the API's own login is `app_runtime`; this gap is local-only.)
 - **Open, for Amber:**
-  1. Should `query.search.chunk_ids` be the retrieved set (what was read and sent to the model provider) rather than the returned/cited set?
+  1. Should `query.search.chunk_ids` be the retrieved set (what was read and sent to the model provider) rather than the returned/cited set? **Settled: the retrieved set (#187).**
   2. App logs (`logger.* "query %r"`) still record question text, while #181's minimization rule covers only the audit payload.
   3. The static UI (app/api/static/app.js) still calls the pre-C3 paths. It has had no sign-in since #169, so it was already unable to reach any protected route. It needs an org picker once browser sign-in exists (#162).
 Why: the audit trail is the record of who read an org's files. A search that errored after retrieval is exactly the event a trail must not lose. The test-identity gap is recorded because it silently voided RLS claims once already.
@@ -2304,10 +2304,16 @@ Date: 2026-11-30
 
 ## #188 — Migration 0007 refuses to run over existing vault rows instead of deleting them
 
-0007 used to start with bare `DELETE FROM chunks; DELETE FROM document_uploads;`, on the assumption that both tables held only local test fixtures. That was true in prod on 2026-10-19 (#161), but prod kept accepting uploads on the shared-key route afterward, and nobody can check the current state while AWS is suspended (#180). Now 0007 counts both tables first. If either holds a row, it raises, and the runner rolls the whole migration back with nothing changed.
+0007 used to start with bare `DELETE FROM chunks; DELETE FROM document_uploads;`, on the assumption that both tables held only local test fixtures. That was true in prod on 2026-10-19 (#161), but prod kept accepting uploads on the shared-key route afterward, and nobody can check the current state while AWS is suspended (#180). Now 0007 locks both tables and counts them first. If either holds a row, it raises, and the runner rolls the whole migration back with nothing changed.
 - **Why not backfill:** a pre-0007 row has no org to assign, and guessing one would be a cross-org leak of its own.
 - **Why not archive automatically:** whether those rows are kept, assigned or archived is Amber's call (#161: "nothing is deleted"), not something a migration should decide silently.
 - **Editing an applied migration:** 0007 has never run on prod. Locally, the dev database's stored checksum for 0007 was updated once to match. A dev database that applied the old 0007 needs the same one-time update.
-- The runbook's Phase C note says to check `report`'s counts before migrating.
+- `report` now lists `public.document_uploads`, and the runbook's Phase C note says which of its lines must read 0 before migrating.
 Why: whole-branch review M2. A migration that silently destroys rows a customer paid to upload is the one failure a snapshot is the only defence against.
+Date: 2026-11-30
+
+## #189 — The real-documents gate reads "Phase C deployed there, plus HTTPS", not "Phase C shipped"
+
+CLAUDE.md's hard constraint said no real partner documents on a deployed instance "until Phase C's per-org retrieval scoping and its cross-org leak tests have shipped". Phase C's leak tests now pass on its branch, so "shipped" had become ambiguous. The constraint now says both gates in full: Phase C deployed to that instance, and that instance on HTTPS with a stable hostname (#162). Nothing is loosened: passing tests on a branch protect nobody while the live instance runs the Phase A build, which searches every org's documents.
+Why: design §15's C7 asks for this note once C6 passes, still separately gated on HTTPS.
 Date: 2026-11-30
