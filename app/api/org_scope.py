@@ -14,17 +14,13 @@ rule (the design's stated two-layers-both-required posture, DECISIONS
 RLS is the second (a backstop against a future route that forgets to call
 this).
 
-Known, stated limitation carried by this layer alone (closed by C4): this
-check proves the caller administers org_id — it does NOT yet prove that a
-query/upload touching `chunks`/`documents` is restricted to ONLY that
-org_id's rows if the caller happens to administer more than one org. RLS
-(migration 0008) already stops any OTHER org's rows from being visible at
-all, but a caller who is `org_admin` of both org_id and some other org Y
-would, until C4 adds retrieve()'s own explicit `WHERE org_id = %s`, see a
-`/query` answer potentially pooling chunks from every org they administer
-rather than exactly the one named in the URL — Amber's answer #2 (#181:
-"one org per request, always") is not fully closed until C4 lands. Noted
-here rather than silently assumed fixed.
+What this check does NOT do on its own: it proves the caller administers
+org_id, not that the rows a route then reads are only org_id's. RLS (0008)
+allows every org the caller administers, so for a person who is org_admin
+of more than one org, each route's own SQL carries the explicit
+`org_id = %s` that keeps it to exactly the org in the path (Amber's answer
+#2): upload's pre-check/upsert, /sources' point lookup, and /query's
+retrieval and citation lookup (app/rag/retrieval.py, Phase C layer C4).
 """
 
 from __future__ import annotations

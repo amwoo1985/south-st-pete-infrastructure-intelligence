@@ -78,7 +78,7 @@ def test_answer_query_end_to_end_with_matching_chunk(tenant, monkeypatch):
     client.chat.completions.create = MagicMock(return_value=_chat_response(payload))
 
     result = answer_query(
-        tenant.conn, client, "pipeline test query", retrieve_kwargs={"candidate_pool_size": 10}
+        tenant.conn, client, "pipeline test query", retrieve_kwargs={"org_id": tenant.org_id, "candidate_pool_size": 10}
     )
 
     assert "rag-pipeline-test-chunk" in {c.chunk_id for c in result.retrieval.chunks}
@@ -103,7 +103,7 @@ def test_answer_query_short_circuits_generation_when_nothing_above_threshold(
         tenant.conn,
         client,
         "pipeline not-in-corpus query",
-        retrieve_kwargs={"threshold": 1.1, "candidate_pool_size": 5},
+        retrieve_kwargs={"org_id": tenant.org_id, "threshold": 1.1, "candidate_pool_size": 5},
     )
 
     assert result.retrieval.is_empty

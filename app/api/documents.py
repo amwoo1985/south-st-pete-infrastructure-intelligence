@@ -76,14 +76,11 @@ schedule time, not re-verified from a token (the background task has no
 request to read one from).
 
 Auth (DECISIONS #169, #181): the route requires a signed-in `org_admin`
-of org_id via app.api.org_scope.require_org_admin. Until Phase C layer
-C4 adds retrieve()'s own explicit per-request org filter, a caller who
-is org_admin of MORE than one org is still only ever scoped to the ONE
-org_id in this path for uploads: the pre-check and upsert filter on
-org_id directly; the completed/failed updates key on the document_id
-that org-scoped upsert returned; and chunk_ids fold org_id into their
-hash. That gap is specific to /query's ranked search (see
-app/api/org_scope.py's module docstring), not this route.
+of org_id via app.api.org_scope.require_org_admin. A caller who is
+org_admin of MORE than one org is still only ever scoped to the ONE
+org_id in this path: the pre-check and upsert filter on org_id directly;
+the completed/failed updates key on the document_id that org-scoped
+upsert returned; and chunk_ids fold org_id into their hash.
 
 Known, disclosed non-improvement (api-review pre-commit finding, this
 round): sign-in does NOT reduce the route's pre-existing request-

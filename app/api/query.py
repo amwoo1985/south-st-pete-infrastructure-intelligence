@@ -104,20 +104,14 @@ def query(
     rather than wrapping already-sync calls in async machinery that buys
     nothing.
 
-    Org-scoped (Phase C layer C3, DECISIONS #181): gated by
+    Org-scoped (Phase C layers C3/C4, DECISIONS #181): gated by
     app.api.org_scope.require_org_admin, so only org_id's own org_admin
-    reaches this. `answer_query()` itself still runs the SAME
-    unscoped-by-org_id SQL it always has (app/rag/retrieval.py) — what
-    actually bounds the visible rows today is migration 0008's RLS, which
-    restricts them to every org THIS caller administers, not yet to
-    exactly org_id alone. For a caller who administers only one org
-    that's already correct; for a caller who administers more than one,
-    it is not yet exactly-one-org-per-request (Amber's answer #2, #181)
-    until Phase C layer C4 adds retrieve()'s own explicit org_id filter.
-    Not silently assumed fixed — see app/api/org_scope.py's docstring."""
+    reaches this, and org_id is passed down to retrieve() (filter before
+    rank) and to the citation lookup — exactly one org per request
+    (Amber's answer #2), even for a person who administers several."""
     conn = ctx.conn
     try:
-        result = answer_query(conn, client, req.question)
+        result = answer_query(conn, client, req.question, retrieve_kwargs={"org_id": org_id})
     except UngroundedAnswerError as exc:
         # Exhausted the bounded corrective retry (DECISIONS #143) without
         # ever producing a citation the code trusts. See module docstring
@@ -212,8 +206,12 @@ def query(
         )
 
     try:
-        citations = _lookup_citations(conn, result.generation.citations)
-        _audit_search(conn, org_id, result.generation.citations, result.generation.not_in_corpus, outcome="answered")
+        citations = _lookup_citations(conn, result.generation.citations, org_id)
+        # The ids actually returned: a cited id the org-filtered lookup
+        # dropped was never shown to the caller, so it isn't logged as shown.
+        _audit_search(
+            conn, org_id, [c.chunk_id for c in citations], result.generation.not_in_corpus, outcome="answered"
+        )
         conn.commit()
     except Exception as audit_exc:
         _raise_audit_failure(conn, org_id, audit_exc)
@@ -285,7 +283,7 @@ def _raise_audit_failure(conn, org_id: UUID, exc: Exception):
     ) from exc
 
 
-def _lookup_citations(conn, chunk_ids: tuple[str, ...]) -> list[Citation]:
+def _lookup_citations(conn, chunk_ids: tuple[str, ...], org_id: UUID) -> list[Citation]:
     """Looks up full attribution for each cited chunk_id so the client
     gets it in one round-trip (orchestrator's directive) rather than a
     bare chunk_id list. Preserves `chunk_ids`' own order (the model's
@@ -295,9 +293,14 @@ def _lookup_citations(conn, chunk_ids: tuple[str, ...]) -> list[Citation]:
         return []
 
     placeholders = ", ".join(["%s"] * len(chunk_ids))
-    sql = f"SELECT {', '.join(_CITATION_COLUMNS)} FROM chunks WHERE chunk_id IN ({placeholders})"
+    # Same single-org filter as retrieval (C4): the cited ids came from this
+    # org's pool, and the lookup can't widen past it either.
+    sql = (
+        f"SELECT {', '.join(_CITATION_COLUMNS)} FROM chunks "
+        f"WHERE org_id = %s AND chunk_id IN ({placeholders})"
+    )
     with conn.cursor() as cur:
-        cur.execute(sql, tuple(chunk_ids))
+        cur.execute(sql, (org_id, *chunk_ids))
         rows = cur.fetchall()
 
     by_chunk_id = {row[0]: row for row in rows}

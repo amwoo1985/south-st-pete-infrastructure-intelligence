@@ -6,10 +6,8 @@ floats to a client) — explicit column list, never SELECT *
 
 Org-scoped (Phase C layer C3, DECISIONS #181): gated by
 app.api.org_scope.require_org_admin, AND the SELECT itself now filters on
-`AND org_id = %s` — unlike /query (whose ranked-search SQL still needs
-layer C4's work), this is a single point lookup by chunk_id, so adding the
-org_id filter here costs nothing and fully closes the "org_admin of
-several orgs" gap for this one route today, not deferred.
+`AND org_id = %s`, which is what keeps a person who administers several
+orgs to exactly the org in the path (RLS alone would allow all of theirs).
 
 A chunk_id belonging to a DIFFERENT org than the one in the path returns
 404 (the same as a chunk_id that doesn't exist at all) — never 403, which

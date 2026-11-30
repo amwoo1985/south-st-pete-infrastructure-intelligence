@@ -98,7 +98,7 @@ def _retrieve(tenant, monkeypatch, query_vector=QUERY_VECTOR, **kwargs):
     monkeypatch.setattr(
         "app.rag.retrieval.get_embedding", lambda client, text: query_vector
     )
-    return retrieve(tenant.conn, MagicMock(), "irrelevant test query text", **kwargs)
+    return retrieve(tenant.conn, MagicMock(), "irrelevant test query text", org_id=tenant.org_id, **kwargs)
 
 
 # --- Relevance threshold -----------------------------------------------
@@ -291,7 +291,9 @@ def test_retrieve_calls_get_embedding_with_client_and_query(tenant, monkeypatch)
     monkeypatch.setattr("app.rag.retrieval.get_embedding", _fake_get_embedding)
     fake_client = MagicMock()
 
-    retrieve(tenant.conn, fake_client, "what is the SHIP income limit?", candidate_pool_size=5)
+    retrieve(
+        tenant.conn, fake_client, "what is the SHIP income limit?", org_id=tenant.org_id, candidate_pool_size=5
+    )
 
     assert captured["client"] is fake_client
     assert captured["text"] == "what is the SHIP income limit?"

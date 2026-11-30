@@ -223,13 +223,18 @@ def test_successful_query_returns_full_citation_attribution(client, tenant, monk
         ),
     )
 
+    seen = {}
+
     def _fake_answer_query(conn, client_, query, **kwargs):
+        seen.update(kwargs)
         return fake_result
 
     monkeypatch.setattr("app.api.query.answer_query", _fake_answer_query)
 
     resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "What is the CBA?"})
     assert resp.status_code == 200
+    # C4: the route hands exactly the path's org down to retrieval.
+    assert {k: str(v) for k, v in seen["retrieve_kwargs"].items()} == {"org_id": tenant.org_id}
     body = resp.json()
     assert body["answer"] == "It's a community benefits agreement."
     assert body["not_in_corpus"] is False
@@ -249,3 +254,53 @@ def test_successful_query_returns_full_citation_attribution(client, tenant, monk
         "outcome": "answered",
         "source": "api",
     }
+
+
+def test_citation_lookup_never_crosses_orgs_for_a_dual_org_admin(client, tenant, other_tenant, monkeypatch):
+    # RLS would let a person who administers both orgs read org B's chunk, so
+    # only _lookup_citations' own org filter keeps it out of an org-A answer.
+    # Upstream, generation already limits citations to retrieved ids; this
+    # pins the second guard on its own.
+    from datetime import datetime, timezone
+
+    from app.db.schema import CHUNK_COLUMNS
+    from app.rag.generation import GenerationResult
+    from app.rag.pipeline import AnswerResult
+    from app.rag.retrieval import RetrievalResult
+
+    other_tenant.grant(tenant.principal, "org_admin")
+
+    def chunk_row(t, chunk_id):
+        now = datetime.now(timezone.utc)
+        v = {
+            "chunk_id": chunk_id, "doc_type": "uploaded_document", "org_id": t.org_id,
+            "document_id": t.document_id, "chunk_text": "text", "content_hash": "h",
+            "section_label": None, "source_url": "upload://x", "published_date": None,
+            "retrieval_timestamp": now, "start_seconds": None, "end_seconds": None,
+            "embedding": None, "embedding_model": None, "embedded_at": None,
+        }
+        return tuple(v[c] for c in CHUNK_COLUMNS)
+
+    own, foreign = "cite-own-" + tenant.org_id[:8], "cite-foreign-" + other_tenant.org_id[:8]
+    sql = f"INSERT INTO chunks ({', '.join(CHUNK_COLUMNS)}) VALUES ({', '.join(['%s'] * len(CHUNK_COLUMNS))})"
+    with tenant.conn.cursor() as cur:
+        cur.execute(sql, chunk_row(tenant, own))
+        cur.execute(sql, chunk_row(other_tenant, foreign))
+    tenant.conn.commit()
+
+    fake = AnswerResult(
+        retrieval=RetrievalResult(
+            query="q", chunks=(), candidates_considered=0, above_threshold=0, deduped_out=0, context_tokens_estimate=0
+        ),
+        generation=GenerationResult(
+            answer="a", citations=(own, foreign), not_in_corpus=False, invalid_citations_dropped=(),
+            model="gpt-4o-mini", prompt_tokens=1, completion_tokens=1,
+        ),
+    )
+    monkeypatch.setattr("app.api.query.answer_query", lambda *a, **k: fake)
+
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "What is the CBA?"})
+    assert resp.status_code == 200
+    assert [c["chunk_id"] for c in resp.json()["citations"]] == [own]
+    [audit] = _search_audits(tenant)
+    assert audit["chunk_ids"] == [own]  # logged as shown only what was shown
