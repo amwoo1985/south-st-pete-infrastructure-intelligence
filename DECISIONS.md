@@ -2226,3 +2226,35 @@ Decision (Amber, 2026-11-05, answering the three questions raised when Phase C's
   - MED/LOW: added an explicit cross-phase column/state precondition table, and specified migration 0007's wipe order (`chunks` deleted before `document_uploads`, both before the rename and the new NOT NULL/FK constraints are added) — low risk since both tables hold only test fixtures locally.
 Why: the three product-policy answers needed to exist before the RLS predicate or the route guard were written, not after (#1 and #3 both change the actual predicate text); the review pass is the project's standing rule for any multi-layer phase design, done now specifically because skipping it is what let five HIGH-severity implementation bugs through on a prior project at the same stage.
 Date: 2026-11-05
+
+## #182 — Phase C uploads: `upload://{org_id}/{file_hash}` supersedes #99's `upload://<sha256>`; org_id threaded as a parameter, `Chunk` unchanged
+
+Decision (Phase C layers C1/C3, DECISIONS #181): an uploaded document's chunks carry `source_url = upload://{org_id}/{file_hash}`, and `chunk_id`'s hash input folds in `org_id`. That supersedes #99's `upload://<sha256>` convention (the C1 review asked for this note). The same bytes uploaded by two orgs are two documents with two independent chunk sets, never a shared row. `org_id`/`document_id` are required parameters of `chunk_uploaded_document()` and `embed_and_insert_chunk(s)`, not fields on `Chunk`.
+- **Deviation from §15's wording**, which said `Chunk` would gain `org_id`: `Chunk` (app/chunking/base.py) is shared by every chunker, and only uploads are org-scoped today. Widening it would force every future chunker to carry a tenant tag.
+Why: #99's convention would make a chunk's id and URL identical across orgs, so two tenants' copies of one file could collide on one row.
+Date: 2026-11-29
+
+## #183 — Phase C vault access is audited on every outcome; local tests must run as `app_runtime`, not `get_connection()`
+
+Decision (Phase C layer C3, built and reviewed in commit 2162739):
+- **Audit rows.** `doc.upload` is written on every upload, including the already-completed short-circuit. `doc.view` is written on a successful `/sources` read only. `query.search` is written for every search past the org check, failed ones included, with an added `outcome` field: `answered`, `ungrounded`, or the refusal's HTTP status. A failure after retrieval has still read org content and may have sent it to OpenAI. `query.search.chunk_ids` holds the ids actually returned to the caller. The question text is never in an audit payload. Audit writes fail closed: no content leaves without its row.
+- **Test identity.** Locally, `get_connection()` logs in as the compose superuser (`cba_dev`: superuser, BYPASSRLS, member of `app_privileged`), so nothing run through it is under RLS. Before C3, tests that said they ran "under RLS" didn't. `tests/conftest.py`'s `tenant`/`make_tenant` logs in as real `app_runtime`, and the API route tests use that login per request. Any future test meant to prove RLS has to use it too. (Deployed, the API's own login is `app_runtime`; this gap is local-only.)
+- **Open, for Amber:**
+  1. Should `query.search.chunk_ids` be the retrieved set (what was read and sent to the model provider) rather than the returned/cited set?
+  2. App logs (`logger.* "query %r"`) still record question text, while #181's minimization rule covers only the audit payload.
+  3. The static UI (app/api/static/app.js) still calls the pre-C3 paths. It has had no sign-in since #169, so it was already unable to reach any protected route. It needs an org picker once browser sign-in exists (#162).
+Why: the audit trail is the record of who read an org's files. A search that errored after retrieval is exactly the event a trail must not lose. The test-identity gap is recorded because it silently voided RLS claims once already.
+Date: 2026-11-29
+
+## #184 — Org-scoped retrieval uses an exact scan over one org's rows, never the HNSW index (measured)
+
+Decision (Phase C layer C4, commit c6ccb74): `retrieve()` ranks only the one requested org's chunks (`org_id` is a required keyword; a missing, pooled or non-UUID value is refused before any embedding call). Ranking runs inside a `MATERIALIZED` CTE, a planner fence, so the HNSW index can't be chosen for this query at any table size. Migration 0009 adds btree `chunks_org_id_idx`. `chunk_id` breaks distance ties. The citation lookup carries the same org filter.
+- **Measured** (design §3.2's caveat, the C4 blocking sub-task). Local pgvector 0.8.6, one 40-chunk org among 4,540 chunks, 3 noise orgs on shared topics, synthetic clustered vectors, 20 queries, recall@40 against exact ground truth.
+  - The planner's own choice at that size is an exact scan: recall 1.000.
+  - **HNSW forced:** 0.039 at the default `ef_search=40` (1.6 of 40 rows returned), 0.229 at 400. The org filter applies after the index scan, so a small org's pool starves.
+  - Iterative scans gave 1.000 (relaxed) and 0.995 (strict). They need pgvector >= 0.8 on RDS, which can't be checked while AWS is suspended (#180), plus a per-session setting.
+- **Cost:** the review measured 72 ms for 3,000 rows in one org, no spill. Cost grows linearly in one org's chunk count, which is fine at 5-10 applications/month.
+- **Left as-is:** the HNSW index (0003) stays in place, unused by retrieval. Dropping it is a separate call. Revisit with iterative scans only if a single org's corpus outgrows an exact scan.
+- **Not verified:** RDS's pgvector version; plans for a tiny org inside a very large table; real embeddings.
+Why: correctness for small orgs can't depend on the planner happening to pick a seq scan at today's table size. The design doc's own fallback was correct by construction, and the measurement showed the risk is real rather than theoretical.
+Date: 2026-11-29
