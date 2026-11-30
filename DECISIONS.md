@@ -2258,3 +2258,11 @@ Decision (Phase C layer C4, commit c6ccb74): `retrieve()` ranks only the one req
 - **Not verified:** RDS's pgvector version; plans for a tiny org inside a very large table; real embeddings.
 Why: correctness for small orgs can't depend on the planner happening to pick a seq scan at today's table size. The design doc's own fallback was correct by construction, and the measurement showed the risk is real rather than theoretical.
 Date: 2026-11-29
+
+## #185 — Upload and per-chunk advisory locks are keyed 64-bit on the org, not on file or chunk alone
+
+Decision (Phase C layer C5): `upload_document()`'s lock key is `hashtextextended(org_id || ':' || file_hash, 0)`, and `embed_and_insert_chunk()`'s per-chunk key is `hashtextextended(org_id || ':' || chunk_id, 0)`. Both were 32-bit `hashtext` of the file hash or chunk_id alone. Identical bytes uploaded by two orgs no longer wait on each other's lock, and each org pays for its own embeddings (no shared cache, §2).
+- **Deviation from §15**, which named `hashtext` (32-bit). A prober holds the candidate file, so its hash isn't secret. What blocks an aimed collision, which would bring the timing tell back, is key width: about 2^64 tries against about 2^32, which is cheap since `hashtext` is public. The per-chunk lock matters most here because it is held across the embedding API call (C5 review MED-1).
+- **Tests** observe the lock wait itself in `pg_locks`, not wall-clock timing. Org B's identical upload never waits while org A holds its lock, and a same-org duplicate always does. Mutation-checked both ways.
+Why: §2/§15's named leak — "two orgs uploading the same bytes would serialize on each other, which leaks through timing that the other org already has that file."
+Date: 2026-11-29

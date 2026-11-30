@@ -311,3 +311,110 @@ def test_background_upload_without_identity_is_rejected_by_rls(client, tenant, m
     status, _, _, total, _ = _real_background_upload(client, tenant, mock_openai_client, monkeypatch, content)
     assert status != "completed"
     assert total == 0
+
+
+# --- Per-org upload lock (Phase C layer C5) ----------------------------------
+
+
+def _hold_upload_lock(tenant, org_id: str, file_hash: str):
+    """Opens a transaction holding the exact lock upload_document() takes
+    for (org_id, file_hash), as a concurrent in-flight upload would."""
+    from app.api.documents import _UPLOAD_LOCK_SQL
+
+    holder = tenant.runtime_connection()
+    with holder.cursor() as cur:
+        cur.execute(_UPLOAD_LOCK_SQL, (org_id, file_hash))
+    return holder
+
+
+def _post_in_thread(client, url: str, content: bytes):
+    import threading
+
+    result = {}
+
+    def run():
+        try:
+            result["resp"] = client.post(url, files={"file": ("same.txt", content, "text/plain")})
+        except BaseException as exc:  # surfaced by _response(), not swallowed
+            result["exc"] = exc
+
+    t = threading.Thread(target=run)
+    t.start()
+    return t, result
+
+
+def _response(result):
+    if "exc" in result:
+        raise result["exc"]
+    return result["resp"]
+
+
+def _someone_waits_on_an_advisory_lock(tenant) -> bool:
+    """True while any backend in this database is blocked on an advisory
+    lock: the request thread is the only other session in play, so this
+    observes "the upload is waiting on a lock" directly, not by timing."""
+    with tenant._admin.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database())"
+        )
+        waiting = cur.fetchone()[0]
+    tenant._admin.rollback()
+    return waiting
+
+
+def _watch(tenant, t, *, until_waiting: bool, deadline_s: float = 10.0) -> bool:
+    """Polls until the request thread finishes, or (if until_waiting) until
+    it is seen waiting on an advisory lock, or the deadline. Returns
+    whether a wait was ever observed."""
+    import time
+
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end and t.is_alive():
+        if _someone_waits_on_an_advisory_lock(tenant):
+            return True
+        if until_waiting:
+            time.sleep(0.02)
+        else:
+            t.join(timeout=0.02)
+    return False
+
+
+def test_another_orgs_identical_upload_does_not_wait_on_this_orgs_lock(client, tenant, other_tenant, mock_background):
+    # No cross-org timing tell: org A's in-flight upload of these bytes must
+    # not slow org B's upload of the same bytes. The caller administers
+    # both orgs so one signed-in identity can reach B's route.
+    other_tenant.grant(tenant.principal, "org_admin")
+    content = b"Identical bytes two orgs both happen to upload."
+    file_hash = hashlib.sha256(content).hexdigest()
+    holder = _hold_upload_lock(tenant, tenant.org_id, file_hash)
+    try:
+        t, result = _post_in_thread(client, f"/orgs/{other_tenant.org_id}/documents/upload", content)
+        waited = _watch(tenant, t, until_waiting=False)
+        finished_while_a_held_its_lock = not t.is_alive()
+    finally:
+        holder.rollback()
+        holder.close()
+        t.join(timeout=10)
+    assert not waited, "org B's upload waited on an advisory lock while org A held its own"
+    assert finished_while_a_held_its_lock
+    assert not t.is_alive()
+    assert _response(result).status_code == 202
+
+
+def test_same_org_identical_upload_still_waits_for_the_first(client, tenant, mock_background):
+    # The lock's original job (DECISIONS #114) is unchanged within one org:
+    # a second identical upload waits, then reads what the first left.
+    content = b"Identical bytes uploaded twice by the same org."
+    file_hash = hashlib.sha256(content).hexdigest()
+    holder = _hold_upload_lock(tenant, tenant.org_id, file_hash)
+    try:
+        t, result = _post_in_thread(client, _url(tenant), content)
+        waited = _watch(tenant, t, until_waiting=True)
+    finally:
+        holder.rollback()
+        holder.close()
+        t.join(timeout=10)
+    assert waited, "a same-org identical upload never waited on the in-flight one's lock"
+    assert not t.is_alive()
+    assert _response(result).status_code == 202

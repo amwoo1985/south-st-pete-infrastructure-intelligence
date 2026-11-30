@@ -235,9 +235,20 @@ def embed_and_insert_chunk(
     unblocked, the second caller's own `_existing_content_hash` check
     correctly sees the row (and content_hash) the first caller just
     committed, and skips.
+
+    Key (Phase C layer C5, DECISIONS #181): 64-bit hashtextextended over
+    (org_id, chunk_id), not the 32-bit hashtext(chunk_id) it used to be.
+    The lock is held across the embedding API call, so another org that
+    found a 32-bit collision with one of this org's chunk keys (hashtext is
+    public, and ~2^32 tries is cheap) could see this org's in-flight upload
+    as a slowdown of its own. At 64 bits, with org_id in the input, aiming
+    a collision is no longer practical.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", (chunk.chunk_id,))
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s || ':' || %s, 0))",
+            (str(org_id), chunk.chunk_id),
+        )
 
     new_content_hash = compute_content_hash(chunk.text)
     row_exists, stored_content_hash = _existing_content_hash(conn, chunk.chunk_id)

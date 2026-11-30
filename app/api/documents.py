@@ -51,16 +51,17 @@ completed row yet" and both schedule a background embedding job — a real
 double OpenAI charge, since the write side alone (ON CONFLICT) doesn't
 prevent the redundant API call from happening in the first place.
 `upload_document()` now takes a `pg_advisory_xact_lock` keyed on
-file_hash before its read, serializing concurrent requests for the same
-hash; `embed_and_insert_chunk` takes the equivalent per-chunk_id lock for
-the same reason at the chunk level. STILL keyed on file_hash alone, not
-(org_id, file_hash) — two different orgs uploading the identical bytes
-now correctly produce two separate `documents` rows (the WHERE/ON
-CONFLICT clauses below are org-scoped), but they still serialize against
-each other's advisory lock unnecessarily, which is a timing side-channel
-(DECISIONS #181/§15's named leak: a slow second request can reveal "some
-other org already has this file"). Re-keying the lock to
-(org_id, file_hash) is Phase C layer C5's stated job, not done here.
+(org_id, file_hash) before its read, serializing concurrent requests for
+the same file within one org; `embed_and_insert_chunk` takes the
+equivalent per-chunk lock for the same reason at the chunk level, also
+keyed 64-bit on (org_id, chunk_id) (app/embeddings/pipeline.py).
+
+Why the org is in the key (Phase C layer C5, DECISIONS #181/§15): keyed on
+file_hash alone, two orgs uploading identical bytes would wait on each
+other's lock, and a slow response would tell one org that another
+already has that file — a timing side channel. No cross-org embedding
+reuse either: two orgs uploading the same bytes each pay for embedding,
+on purpose (§2), since a shared cache would be the same oracle.
 
 Background-task identity (Phase C layer C3, DECISIONS #181 — review
 HIGH-2, fixed here): `_process_upload_background` used to open its own
@@ -159,6 +160,16 @@ _CONTENT_TYPE_TO_KIND = {
 # an absent or generic "application/octet-stream" Content-Type; this app
 # decides its own canonical value once `kind` is known).
 _KIND_TO_CANONICAL_CONTENT_TYPE = {v: k for k, v in _CONTENT_TYPE_TO_KIND.items()}
+
+# Per-org upload lock key (Phase C layer C5). hashtextextended is 64-bit
+# (design §15 named the 32-bit hashtext): two different (org, file) pairs
+# sharing a key would wait on each other again, reopening the timing tell.
+# A prober holds the candidate file, so its hash is no secret; what blocks
+# an aimed collision is the key width (~2^64 tries, versus ~2^32 for
+# hashtext, which is cheap) plus needing the victim's org_id. The ':'
+# separator keeps the input unambiguous.
+_UPLOAD_LOCK_KEY_SQL = "hashtextextended(%s || ':' || %s, 0)"
+_UPLOAD_LOCK_SQL = f"SELECT pg_advisory_xact_lock({_UPLOAD_LOCK_KEY_SQL})"
 
 _SELECT_UPLOAD_SQL = (
     "SELECT document_id, status, original_filename, chunk_count, uploaded_at, completed_at, failure_reason "
@@ -299,13 +310,12 @@ async def upload_document(
         # row yet" and both upsert-and-schedule a background task — a
         # real double embedding-API charge, not just a redundant DB
         # write (chunk_id ON CONFLICT already made the write side safe).
-        # Transaction-scoped: a second request for the same file_hash
-        # blocks here until the first's transaction commits, then reads
+        # Transaction-scoped: a second request for the same (org_id,
+        # file_hash) blocks here until the first's transaction commits, then reads
         # whatever state the first one just left behind. Keyed on
-        # file_hash alone, not (org_id, file_hash) — see module docstring
-        # (C5's stated, not-yet-done rekey).
+        # (org_id, file_hash) — see module docstring and _UPLOAD_LOCK_SQL.
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", (file_hash,))
+            cur.execute(_UPLOAD_LOCK_SQL, (str(org_id), file_hash))
             cur.execute(_SELECT_UPLOAD_SQL, (org_id, file_hash))
             existing = cur.fetchone()
 
