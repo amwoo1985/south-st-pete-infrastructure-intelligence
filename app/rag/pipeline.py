@@ -13,6 +13,7 @@ call, for logging/debugging/citation-display purposes.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import openai
@@ -35,13 +36,22 @@ def answer_query(
     *,
     retrieve_kwargs: dict | None = None,
     generate_kwargs: dict | None = None,
+    on_retrieved: Callable[[RetrievalResult], None] | None = None,
 ) -> AnswerResult:
     """Retrieves, then generates. Propagates whatever either step raises
     — no exception handling of its own beyond what retrieve()/
     generate_answer() already do (both already fail loud with typed
     exceptions per .claude/rules/rag.md; swallowing anything here would
-    just re-hide it one layer up)."""
+    just re-hide it one layer up).
+
+    `on_retrieved`, if given, is called with the retrieval result before
+    generation starts, so a caller can still see what was read (and is
+    about to be sent to the model provider) when generation then raises:
+    the /query audit logs the retrieved set on every outcome (DECISIONS
+    #187)."""
     retrieval_result = retrieve(conn, client, query, **(retrieve_kwargs or {}))
+    if on_retrieved is not None:
+        on_retrieved(retrieval_result)
     generation_result = generate_answer(
         client, query, retrieval_result.chunks, **(generate_kwargs or {})
     )

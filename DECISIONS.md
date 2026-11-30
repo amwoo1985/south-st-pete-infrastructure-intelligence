@@ -2290,3 +2290,14 @@ Decision (Phase C layer C6): `tests/api/test_vault_leaks.py` is Phase C's accept
   - log output was not audited for other orgs' content
 Why: §15 makes C6 Phase C's acceptance gate, and CLAUDE.md bars real partner documents on a deployed instance until it has shipped. The structural guards exist because the most likely future leak is a new route nobody remembered to guard.
 Date: 2026-11-30
+
+## #187 — `query.search` audits the retrieved set, on every outcome
+
+Settles open question 1 from #183. `query.search.chunk_ids` is now every chunk the search read and handed to the model provider, in retrieval rank order, cited or not. Before, it held only the cited chunks the caller was shown.
+- **Failures after retrieval** (ungrounded, generation errors, OpenAI errors) now log what was read too; before, they logged `[]`. `answer_query()` gained an `on_retrieved` callback that runs before generation, so the route still knows the retrieved ids when generation raises.
+- **Failures before retrieval finishes** (embedding errors) still log `[]`: nothing was read.
+- **An answer withheld after retrieval** (citation lookup or audit write failed) still gets a best-effort `outcome="500"` row with the retrieved ids (whole-branch review M1).
+- **Fail-closed, stated precisely:** an answer never leaves without its audit row. A *refused* search's row is best-effort: if that write itself fails, it's logged, not retried, so a refused search can in that rare case read and send content with no row (review L2). This narrows #183's "audit writes fail closed".
+- The cited set isn't stored separately; the caller's response carries it, and it's always a subset of the retrieved set.
+Why: the audit's job is to record what org content left the database. The cited set under-records it: a search that read ten chunks and cited one sent all ten to the model provider.
+Date: 2026-11-30

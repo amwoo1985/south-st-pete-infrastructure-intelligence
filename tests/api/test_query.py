@@ -290,7 +290,12 @@ def test_citation_lookup_never_crosses_orgs_for_a_dual_org_admin(client, tenant,
 
     fake = AnswerResult(
         retrieval=RetrievalResult(
-            query="q", chunks=(), candidates_considered=0, above_threshold=0, deduped_out=0, context_tokens_estimate=0
+            query="q",
+            chunks=(_retrieved(own),),
+            candidates_considered=1,
+            above_threshold=1,
+            deduped_out=0,
+            context_tokens_estimate=1,
         ),
         generation=GenerationResult(
             answer="a", citations=(own, foreign), not_in_corpus=False, invalid_citations_dropped=(),
@@ -303,4 +308,128 @@ def test_citation_lookup_never_crosses_orgs_for_a_dual_org_admin(client, tenant,
     assert resp.status_code == 200
     assert [c["chunk_id"] for c in resp.json()["citations"]] == [own]
     [audit] = _search_audits(tenant)
-    assert audit["chunk_ids"] == [own]  # logged as shown only what was shown
+    # The retrieved set (DECISIONS #187), which retrieval already limits to
+    # this org; the foreign id the model "cited" was never read, so never logged.
+    assert audit["chunk_ids"] == [own]
+
+
+# --- query.search logs the RETRIEVED set (DECISIONS #187) --------------------
+
+
+def _retrieved(chunk_id):
+    from app.rag.retrieval import RetrievedChunk
+
+    return RetrievedChunk(
+        chunk_id=chunk_id, doc_type="uploaded_document", chunk_text="t", section_label=None,
+        source_url="upload://x", published_date=None, similarity=0.9,
+    )
+
+
+def _retrieval(*chunk_ids):
+    from app.rag.retrieval import RetrievalResult
+
+    return RetrievalResult(
+        query="q", chunks=tuple(_retrieved(c) for c in chunk_ids), candidates_considered=len(chunk_ids),
+        above_threshold=len(chunk_ids), deduped_out=0, context_tokens_estimate=1,
+    )
+
+
+def _retrieves_then_raises(exc, *chunk_ids):
+    """Stands in for answer_query when retrieval succeeded and generation
+    then raised: reports the retrieval through on_retrieved first, exactly
+    as the real pipeline does."""
+
+    def fake(conn, client_, query, *, on_retrieved=None, **kwargs):
+        assert on_retrieved is not None, "the route must ask to see what was retrieved"
+        on_retrieved(_retrieval(*chunk_ids))
+        raise exc
+
+    return fake
+
+
+def test_answered_search_audits_every_retrieved_chunk_not_just_the_cited_ones(client, tenant, monkeypatch):
+    from app.rag.generation import GenerationResult
+    from app.rag.pipeline import AnswerResult
+
+    fake = AnswerResult(
+        retrieval=_retrieval("ret-a", "ret-b", "ret-c"),
+        generation=GenerationResult(
+            answer="a", citations=(), not_in_corpus=False, invalid_citations_dropped=(),
+            model="gpt-4o-mini", prompt_tokens=1, completion_tokens=1,
+        ),
+    )
+    monkeypatch.setattr("app.api.query.answer_query", lambda *a, **k: fake)
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "q?"})
+    assert resp.status_code == 200
+    [audit] = _search_audits(tenant)
+    assert audit["chunk_ids"] == ["ret-a", "ret-b", "ret-c"]  # rank order, none cited
+    assert audit["outcome"] == "answered"
+
+
+def test_ungrounded_search_audits_what_was_retrieved(client, tenant, monkeypatch):
+    monkeypatch.setattr(
+        "app.api.query.answer_query",
+        _retrieves_then_raises(UngroundedAnswerError("x"), "ret-a", "ret-b"),
+    )
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "q?"})
+    assert resp.status_code == 200
+    [audit] = _search_audits(tenant)
+    assert audit["chunk_ids"] == ["ret-a", "ret-b"]
+    assert audit["outcome"] == "ungrounded"
+
+
+@pytest.mark.parametrize(
+    "exc, status",
+    [
+        (GenerationValidationError("bad json"), 502),
+        (openai.APITimeoutError(request=_REQUEST), 504),
+        (RuntimeError("boom"), 500),
+    ],
+)
+def test_generation_failure_after_retrieval_still_audits_what_was_read(client, tenant, monkeypatch, exc, status):
+    # Retrieval read these chunks and they went to the model provider before
+    # generation failed; the refused search's row must say so.
+    monkeypatch.setattr("app.api.query.answer_query", _retrieves_then_raises(exc, "ret-a"))
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "q?"})
+    assert resp.status_code == status
+    [audit] = _search_audits(tenant)
+    assert audit["chunk_ids"] == ["ret-a"]
+    assert audit["outcome"] == str(status)
+
+
+def test_failure_before_retrieval_finishes_audits_nothing_read(client, tenant, monkeypatch):
+    monkeypatch.setattr("app.api.query.answer_query", _raise(EmbeddingValidationError("bad shape")))
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "q?"})
+    assert resp.status_code == 502
+    [audit] = _search_audits(tenant)
+    assert audit["chunk_ids"] == []
+
+
+def test_answer_withheld_after_retrieval_still_audits_what_was_read(client, tenant, monkeypatch):
+    # Retrieval and generation both succeeded, so the chunks already went to
+    # the model provider; a DB error at citation lookup withholds the answer
+    # (fail closed) but must not erase the record of what was read.
+    import psycopg
+
+    from app.rag.generation import GenerationResult
+    from app.rag.pipeline import AnswerResult
+
+    fake = AnswerResult(
+        retrieval=_retrieval("ret-a", "ret-b"),
+        generation=GenerationResult(
+            answer="a", citations=("ret-a",), not_in_corpus=False, invalid_citations_dropped=(),
+            model="gpt-4o-mini", prompt_tokens=1, completion_tokens=1,
+        ),
+    )
+    monkeypatch.setattr("app.api.query.answer_query", lambda *a, **k: fake)
+
+    def broken_lookup(*a, **k):
+        raise psycopg.OperationalError("connection hiccup")
+
+    monkeypatch.setattr("app.api.query._lookup_citations", broken_lookup)
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "q?"})
+    assert resp.status_code == 500
+    assert "connection hiccup" not in resp.text
+    [audit] = _search_audits(tenant)
+    assert audit["chunk_ids"] == ["ret-a", "ret-b"]
+    assert audit["outcome"] == "500"
