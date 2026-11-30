@@ -23,6 +23,7 @@ from app.chunking.uploaded_document import (
 
 FIXTURES_ROOT = Path(__file__).parent.parent / "fixtures"
 FILE_HASH = "deadbeef" * 8  # fixed, arbitrary 64-hex-char stand-in for a real sha256
+ORG_ID = "org-11111111-1111-1111-1111-111111111111"  # fixed, arbitrary org_id stand-in (Phase C layer C1, DECISIONS #181)
 
 
 def _txt_bytes(*paragraphs: str) -> bytes:
@@ -50,13 +51,13 @@ def _docx_bytes(paragraphs: list[tuple[str, str | None]]) -> bytes:
 def test_paragraphs_under_cap_group_into_one_chunk():
     raw = _txt_bytes("Paragraph one.", "Paragraph two.", "Paragraph three.")
     chunks = chunk_uploaded_document(
-        raw, filename="doc.txt", file_hash=FILE_HASH, kind="txt", target_chars=2000
+        raw, filename="doc.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=2000
     )
     assert len(chunks) == 1
     assert chunks[0].text == "Paragraph one.\n\nParagraph two.\n\nParagraph three."
     assert chunks[0].doc_type == DOC_TYPE
     assert chunks[0].section_label == "doc.txt"
-    assert chunks[0].attribution.source_url == f"upload://{FILE_HASH}"
+    assert chunks[0].attribution.source_url == f"upload://{ORG_ID}/{FILE_HASH}"
     assert chunks[0].attribution.published_date is None
 
 
@@ -66,7 +67,7 @@ def test_paragraphs_split_into_multiple_groups_once_cap_exceeded():
     para = "x" * 100
     raw = _txt_bytes(para, para, para, para, para)
     chunks = chunk_uploaded_document(
-        raw, filename="doc.txt", file_hash=FILE_HASH, kind="txt", target_chars=250
+        raw, filename="doc.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=250
     )
     assert len(chunks) == 3  # [p,p] [p,p] [p]
     assert [c.text.count("\n\n") + 1 for c in chunks] == [2, 2, 1]
@@ -85,7 +86,7 @@ def test_oversized_single_paragraph_is_never_split():
     oversized = "y" * 3000  # alone, already over a 2000-char cap
     raw = _txt_bytes(oversized)
     chunks = chunk_uploaded_document(
-        raw, filename="doc.txt", file_hash=FILE_HASH, kind="txt", target_chars=2000
+        raw, filename="doc.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=2000
     )
     assert len(chunks) == 1
     assert chunks[0].text == oversized  # intact, not truncated or split
@@ -96,7 +97,7 @@ def test_oversized_paragraph_does_not_absorb_the_next_paragraph():
     small = "small paragraph"
     raw = _txt_bytes(oversized, small)
     chunks = chunk_uploaded_document(
-        raw, filename="doc.txt", file_hash=FILE_HASH, kind="txt", target_chars=2000
+        raw, filename="doc.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=2000
     )
     assert len(chunks) == 2
     assert chunks[0].text == oversized
@@ -116,7 +117,7 @@ def test_docx_headings_create_section_boundaries():
         ]
     )
     chunks = chunk_uploaded_document(
-        raw, filename="doc.docx", file_hash=FILE_HASH, kind="docx", target_chars=2000
+        raw, filename="doc.docx", org_id=ORG_ID, file_hash=FILE_HASH, kind="docx", target_chars=2000
     )
     assert len(chunks) == 2
     assert chunks[0].section_label == "Intro"
@@ -138,7 +139,7 @@ def test_docx_content_before_first_heading_is_its_own_section():
         ]
     )
     chunks = chunk_uploaded_document(
-        raw, filename="doc.docx", file_hash=FILE_HASH, kind="docx", target_chars=2000
+        raw, filename="doc.docx", org_id=ORG_ID, file_hash=FILE_HASH, kind="docx", target_chars=2000
     )
     assert len(chunks) == 2
     assert chunks[0].section_label == "doc.docx"  # no heading -> filename fallback
@@ -149,7 +150,7 @@ def test_docx_content_before_first_heading_is_its_own_section():
 def test_docx_without_any_headings_falls_back_to_filename_label():
     raw = _docx_bytes([("Just a plain paragraph, no heading styles at all.", None)])
     chunks = chunk_uploaded_document(
-        raw, filename="plain.docx", file_hash=FILE_HASH, kind="docx", target_chars=2000
+        raw, filename="plain.docx", org_id=ORG_ID, file_hash=FILE_HASH, kind="docx", target_chars=2000
     )
     assert len(chunks) == 1
     assert chunks[0].section_label == "plain.docx"
@@ -161,7 +162,7 @@ def test_docx_oversized_heading_section_still_splits_by_size_not_split_paragraph
         [("Big Section", "Heading 1")] + [(para, None)] * 5
     )
     chunks = chunk_uploaded_document(
-        raw, filename="doc.docx", file_hash=FILE_HASH, kind="docx", target_chars=250
+        raw, filename="doc.docx", org_id=ORG_ID, file_hash=FILE_HASH, kind="docx", target_chars=250
     )
     # Same 2-per-group math as the TXT cap test above, but now within one
     # heading's section -> "(part N)" suffix on the heading label itself.
@@ -179,13 +180,13 @@ def test_docx_oversized_heading_section_still_splits_by_size_not_split_paragraph
 def test_whitespace_only_txt_raises_empty_document_error():
     raw = "   \n\n\t\n  ".encode("utf-8")
     with pytest.raises(EmptyDocumentError):
-        chunk_uploaded_document(raw, filename="blank.txt", file_hash=FILE_HASH, kind="txt")
+        chunk_uploaded_document(raw, filename="blank.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt")
 
 
 def test_docx_with_only_blank_paragraphs_raises_empty_document_error():
     raw = _docx_bytes([("", None), ("   ", None)])
     with pytest.raises(EmptyDocumentError):
-        chunk_uploaded_document(raw, filename="blank.docx", file_hash=FILE_HASH, kind="docx")
+        chunk_uploaded_document(raw, filename="blank.docx", org_id=ORG_ID, file_hash=FILE_HASH, kind="docx")
 
 
 # --- Deterministic / idempotent chunk_ids ------------------------------------
@@ -193,21 +194,21 @@ def test_docx_with_only_blank_paragraphs_raises_empty_document_error():
 
 def test_chunk_ids_are_deterministic_across_repeated_calls():
     raw = _txt_bytes("Paragraph one.", "Paragraph two.")
-    first = chunk_uploaded_document(raw, filename="doc.txt", file_hash=FILE_HASH, kind="txt")
-    second = chunk_uploaded_document(raw, filename="doc.txt", file_hash=FILE_HASH, kind="txt")
+    first = chunk_uploaded_document(raw, filename="doc.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt")
+    second = chunk_uploaded_document(raw, filename="doc.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt")
     assert [c.chunk_id for c in first] == [c.chunk_id for c in second]
     # Never derived from a random/incrementing source (app/chunking/base.py
     # contract) — a different file_hash must change the id even for
     # byte-identical content.
     other_hash_chunks = chunk_uploaded_document(
-        raw, filename="doc.txt", file_hash="a" * 64, kind="txt"
+        raw, filename="doc.txt", org_id=ORG_ID, file_hash="a" * 64, kind="txt"
     )
     assert [c.chunk_id for c in first] != [c.chunk_id for c in other_hash_chunks]
 
 
 def test_unsupported_kind_raises_value_error():
     with pytest.raises(ValueError):
-        chunk_uploaded_document(b"content", filename="doc.xyz", file_hash=FILE_HASH, kind="xyz")
+        chunk_uploaded_document(b"content", filename="doc.xyz", org_id=ORG_ID, file_hash=FILE_HASH, kind="xyz")
 
 
 # --- Real PDF fixture smoke test ---------------------------------------------
@@ -216,7 +217,7 @@ def test_unsupported_kind_raises_value_error():
 def test_real_pdf_fixture_produces_nonempty_chunks():
     raw = (FIXTURES_ROOT / "uploaded_document" / "sample_agenda.pdf").read_bytes()
     chunks = chunk_uploaded_document(
-        raw, filename="sample_agenda.pdf", file_hash=FILE_HASH, kind="pdf"
+        raw, filename="sample_agenda.pdf", org_id=ORG_ID, file_hash=FILE_HASH, kind="pdf"
     )
     assert len(chunks) >= 1
     assert all(c.doc_type == DOC_TYPE for c in chunks)
@@ -263,7 +264,7 @@ def test_pdf_paragraph_spanning_a_page_break_is_not_split(monkeypatch):
     # one real paragraph, making the page-break-merge behavior directly
     # observable.
     chunks = chunk_uploaded_document(
-        b"fake-pdf-bytes", filename="split.pdf", file_hash=FILE_HASH, kind="pdf", target_chars=10
+        b"fake-pdf-bytes", filename="split.pdf", org_id=ORG_ID, file_hash=FILE_HASH, kind="pdf", target_chars=10
     )
     assert len(chunks) == 2
     assert chunks[0].text == (
@@ -287,7 +288,7 @@ def test_oversized_paragraph_beyond_safety_ceiling_gets_sentence_split():
 
     raw = _txt_bytes(huge_paragraph)
     chunks = chunk_uploaded_document(
-        raw, filename="huge.txt", file_hash=FILE_HASH, kind="txt", target_chars=2000
+        raw, filename="huge.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=2000
     )
 
     assert len(chunks) > 1
@@ -308,7 +309,7 @@ def test_oversized_paragraph_with_no_sentence_boundaries_hard_splits():
     huge_paragraph = "w" * (MAX_SAFE_CHUNK_TEXT_CHARS + 1000)
     raw = _txt_bytes(huge_paragraph)
     chunks = chunk_uploaded_document(
-        raw, filename="wall.txt", file_hash=FILE_HASH, kind="txt", target_chars=2000
+        raw, filename="wall.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=2000
     )
 
     assert len(chunks) == 2
@@ -326,7 +327,7 @@ def test_paragraph_under_safety_ceiling_is_never_run_through_the_fallback():
     paragraph = "y" * (MAX_SAFE_CHUNK_TEXT_CHARS - 100)
     raw = _txt_bytes(paragraph)
     chunks = chunk_uploaded_document(
-        raw, filename="fits.txt", file_hash=FILE_HASH, kind="txt", target_chars=2000
+        raw, filename="fits.txt", org_id=ORG_ID, file_hash=FILE_HASH, kind="txt", target_chars=2000
     )
     assert len(chunks) == 1
     assert chunks[0].text == paragraph
@@ -343,7 +344,7 @@ def test_docx_without_headings_logs_debug_for_a_substantial_document(caplog):
     raw = _docx_bytes(paragraphs)
     with caplog.at_level("DEBUG", logger="chunking.uploaded_document"):
         chunk_uploaded_document(
-            raw, filename="no_headings.docx", file_hash=FILE_HASH, kind="docx"
+            raw, filename="no_headings.docx", org_id=ORG_ID, file_hash=FILE_HASH, kind="docx"
         )
     assert any(
         "zero `Heading N`-styled paragraphs detected" in record.message

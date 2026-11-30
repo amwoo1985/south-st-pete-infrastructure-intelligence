@@ -3,9 +3,9 @@
 Every test in this directory requires the docker-compose `db` service to
 be up, same as tests/db/ (tests/db/conftest.py's docstring) — app.api.main
 imports app.db.connection directly and its lifespan checks the real
-schema is current on startup (tests/conftest.py migrates it first), and several routes (`/sources`, `/documents/
-upload`) do real reads/writes against the real `chunks`/`document_uploads`
-tables rather than a mocked DB, consistent with this repo's "no precedent
+schema is current on startup (tests/conftest.py migrates it first), and the vault routes (`/orgs/{org_id}/sources`,
+`/orgs/{org_id}/documents/upload`) do real reads/writes against the real
+`chunks`/`documents` tables rather than a mocked DB, consistent with this repo's "no precedent
 for mocking Postgres" convention (tests/db/conftest.py).
 
 OpenAI is still always mocked (DECISIONS #72/#90) — no test in this
@@ -17,7 +17,6 @@ directly so the real RAG pipeline's OpenAI calls never fire either.
 
 from __future__ import annotations
 
-import uuid
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,8 +24,6 @@ from fastapi.testclient import TestClient
 
 from app.api.main import app
 from app.auth.context import AuthContext, get_auth_context
-from app.auth.principal import Principal
-from app.db.connection import get_connection
 
 
 @pytest.fixture(scope="session")
@@ -53,27 +50,27 @@ def mock_openai_client(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _signed_in(request):
-    """Every protected route needs a signed-in user (DECISIONS #169). These
-    tests are about what the routes do, so they replace the sign-in check
-    with a fixed person on a real connection. tests/api/test_auth_required.py
-    (opted out here) exercises the real check with real tokens."""
+    """Every protected route needs a signed-in user (DECISIONS #169), and
+    the vault routes need that user to be `org_admin` of the org in the
+    path (DECISIONS #181). These tests are about what the routes do, so they
+    replace the sign-in check with the `tenant` fixture's real org_admin
+    (tests/conftest.py) on a real, identified connection — a real
+    membership, so require_org_admin and RLS both run for real. Tests reach
+    the same org via their own `tenant` argument. tests/api/test_auth_required.py
+    (opted out here) exercises the real sign-in check with real tokens."""
     if request.module.__name__.rsplit(".", 1)[-1] in ("test_auth_required", "test_admin", "test_invitations"):
         yield
         return
 
+    tenant = request.getfixturevalue("tenant")
+
     def fake_context():
-        conn = get_connection()
+        # A real app_runtime login (what the deployed API uses), not
+        # get_connection() — locally that's the compose superuser, which
+        # bypasses RLS and would make these tests prove nothing about it.
+        conn = tenant.runtime_connection()
         try:
-            yield AuthContext(
-                principal=Principal(
-                    user_id=uuid.uuid4(),
-                    cognito_sub="sub-test-signed-in",
-                    email="signed-in@example.org",
-                    display_name=None,
-                    is_platform_admin=False,
-                ),
-                conn=conn,
-            )
+            yield AuthContext(principal=tenant.principal, conn=conn)
         finally:
             conn.close()
 

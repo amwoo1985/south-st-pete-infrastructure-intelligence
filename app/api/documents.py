@@ -1,20 +1,31 @@
-"""POST /documents/upload — accepts a PDF/DOCX/TXT file, hashes it,
-parses/chunks/embeds it as a FastAPI BackgroundTask, and stores an
-idempotency ledger row in `document_uploads` (app/api/schema.py).
+"""POST /orgs/{org_id}/documents/upload — accepts a PDF/DOCX/TXT file,
+hashes it, parses/chunks/embeds it as a FastAPI BackgroundTask, and
+stores an idempotency ledger row in `documents` (app/api/schema.py).
+
+Org-scoped (Phase C layer C3, DECISIONS #181): the route lives under
+/orgs/{org_id}/..., gated by app.api.org_scope.require_org_admin — only
+`org_admin` reaches the vault (Amber's answer #3), and every call is
+locked to exactly the one org_id in the path (answer #2). RLS (migration
+0008) backstops this at the database layer; this check exists for a
+clean, deliberate 403 rather than relying on RLS alone.
 
 BackgroundTasks, not a Granicus-style polling worker table (directive,
 already decided): this is a one-shot job (seconds, not hours) over a
 file already fully in memory, not a multi-hour recurring transcription
 job — the (since-removed, DECISIONS #158) Granicus worker-table pattern
 ("FOR UPDATE SKIP LOCKED claiming, stale-row recovery") was written for
-that different shape of problem. `document_uploads.status` still gives
-this a self-healing retry story (see below), just without a claim table.
+that different shape of problem. `documents.status` still gives this a
+self-healing retry story (see below), just without a claim table.
 
-Idempotency contract (directive, already decided):
-  - `status='completed'` for this file_hash -> return the existing
-    record immediately, HTTP 200. No reprocessing, no new embedding API
-    calls — the actual idempotency-on-hash contract, not just
-    "don't crash on a duplicate" (.claude/rules/deploy.md's
+Idempotency contract (directive, already decided), now keyed on
+(org_id, file_hash) rather than file_hash alone (migration 0007 —
+`documents.document_id` is the real surrogate PK; `UNIQUE(org_id,
+file_hash)` is the idempotency key, so the SAME bytes uploaded by two
+different orgs are two different documents, never one shared ledger row):
+  - `status='completed'` for this (org_id, file_hash) -> return the
+    existing record immediately, HTTP 200. No reprocessing, no new
+    embedding API calls — the actual idempotency-on-hash contract, not
+    just "don't crash on a duplicate" (.claude/rules/deploy.md's
     idempotency-key-and-pre-check rule).
   - `status='processing'` or `'failed'`, or no row at all -> upsert to
     `status='processing'` (clearing failure_reason), schedule the
@@ -26,11 +37,12 @@ Idempotency contract (directive, already decided):
     attempt is what self-heals a stuck 'processing' row, exactly the way
     a 'failed' row already self-heals on retry.
 
-Chunk ids are derived deterministically from file_hash + position
-(app/chunking/uploaded_document.py) — so a retry reprocessing the same
-bytes produces the SAME chunk_ids and upserts cleanly via
-app.embeddings.pipeline.embed_and_insert_chunk's ON CONFLICT logic,
-rather than duplicating rows or re-paying for chunks already embedded.
+Chunk ids are derived deterministically from org_id + file_hash +
+position (app/chunking/uploaded_document.py) — so a retry reprocessing
+the same bytes for the same org produces the SAME chunk_ids and upserts
+cleanly via app.embeddings.pipeline.embed_and_insert_chunk's ON CONFLICT
+logic, rather than duplicating rows or re-paying for chunks already
+embedded.
 
 Concurrency (api-review pre-commit finding, DECISIONS #114): the above
 was originally plain check-then-act with no lock, so two requests for the
@@ -41,23 +53,48 @@ prevent the redundant API call from happening in the first place.
 `upload_document()` now takes a `pg_advisory_xact_lock` keyed on
 file_hash before its read, serializing concurrent requests for the same
 hash; `embed_and_insert_chunk` takes the equivalent per-chunk_id lock for
-the same reason at the chunk level.
+the same reason at the chunk level. STILL keyed on file_hash alone, not
+(org_id, file_hash) — two different orgs uploading the identical bytes
+now correctly produce two separate `documents` rows (the WHERE/ON
+CONFLICT clauses below are org-scoped), but they still serialize against
+each other's advisory lock unnecessarily, which is a timing side-channel
+(DECISIONS #181/§15's named leak: a slow second request can reveal "some
+other org already has this file"). Re-keying the lock to
+(org_id, file_hash) is Phase C layer C5's stated job, not done here.
 
-Auth (DECISIONS #169, replacing #144's shared upload key): the route requires
-a signed-in user via app.auth.context.get_auth_context, like every API
-route except /health. Until Phase C adds per-organization document scoping,
-any signed-in user's upload lands in the one shared corpus (no real partner
-documents on a deployed instance until then; CLAUDE.md).
+Background-task identity (Phase C layer C3, DECISIONS #181 — review
+HIGH-2, fixed here): `_process_upload_background` used to open its own
+connection with NO acting user ever set — under migration 0008's RLS,
+every chunk/document write from that path would now be silently rejected
+(app_actor() NULL, WITH CHECK fails). The route captures `ctx.principal`
+(already verified org_admin of org_id by require_org_admin) and the
+`document_id` from the upsert, and passes both into the background task,
+which calls `set_acting_user` on its OWN connection (app.auth.context,
+the same helper the request-scoped path uses) before any write — the
+captured identity is reconstructed from values already verified at
+schedule time, not re-verified from a token (the background task has no
+request to read one from).
+
+Auth (DECISIONS #169, #181): the route requires a signed-in `org_admin`
+of org_id via app.api.org_scope.require_org_admin. Until Phase C layer
+C4 adds retrieve()'s own explicit per-request org filter, a caller who
+is org_admin of MORE than one org is still only ever scoped to the ONE
+org_id in this path for uploads: the pre-check and upsert filter on
+org_id directly; the completed/failed updates key on the document_id
+that org-scoped upsert returned; and chunk_ids fold org_id into their
+hash. That gap is specific to /query's ranked search (see
+app/api/org_scope.py's module docstring), not this route.
 
 Known, disclosed non-improvement (api-review pre-commit finding, this
 round): sign-in does NOT reduce the route's pre-existing request-
 body-buffering exposure. Starlette parses the full multipart body before
 FastAPI resolves ANY dependency, authenticated or not — an unauthenticated
 caller can still force this process to buffer an arbitrarily large upload
-before ever reaching `get_auth_context()` and getting rejected.
-Already disclosed below (`MAX_UPLOAD_BYTES`'s comment) as deploy-infra's
-open proxy-level-limit item; this change doesn't touch that gap either
-way, and nothing here should be read as claiming otherwise.
+before ever reaching `get_auth_context()`/`require_org_admin()` and
+getting rejected. Already disclosed below (`MAX_UPLOAD_BYTES`'s comment)
+as deploy-infra's open proxy-level-limit item; this change doesn't touch
+that gap either way, and nothing here should be read as claiming
+otherwise.
 """
 
 from __future__ import annotations
@@ -66,6 +103,7 @@ import hashlib
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 from fastapi import (
     APIRouter,
@@ -77,11 +115,14 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from psycopg.types.json import Jsonb
 
 from app.api.dependencies import get_openai_client
+from app.api.org_scope import require_org_admin
 from app.api.schemas import DocumentUploadResponse
+from app.auth.context import AuthContext, set_acting_user
+from app.auth.principal import Principal
 from app.chunking.uploaded_document import chunk_uploaded_document
-from app.auth.context import AuthContext, get_auth_context
 from app.db.connection import get_connection
 from app.embeddings.pipeline import embed_and_insert_chunks
 
@@ -123,8 +164,8 @@ _CONTENT_TYPE_TO_KIND = {
 _KIND_TO_CANONICAL_CONTENT_TYPE = {v: k for k, v in _CONTENT_TYPE_TO_KIND.items()}
 
 _SELECT_UPLOAD_SQL = (
-    "SELECT status, original_filename, chunk_count, uploaded_at, completed_at, failure_reason "
-    "FROM document_uploads WHERE file_hash = %s"
+    "SELECT document_id, status, original_filename, chunk_count, uploaded_at, completed_at, failure_reason "
+    "FROM documents WHERE org_id = %s AND file_hash = %s"
 )
 
 # uploaded_at is deliberately NOT in the SET clause: on a retry (conflict)
@@ -135,28 +176,54 @@ _SELECT_UPLOAD_SQL = (
 # 'completed' row short-circuits before reaching this statement), so
 # both should already be NULL/stale, but resetting them explicitly keeps
 # this statement correct even if that invariant is ever violated.
+# ON CONFLICT (org_id, file_hash) (migration 0007's idempotency key, not
+# the bare file_hash PK the pre-Phase-C schema had) reuses the SAME
+# document_id on a retry — RETURNING always gives back the real row's
+# surrogate PK, never a fresh one, so chunk_id derivation (which does not
+# depend on document_id) and the chunks.document_id FK stay stable
+# across retries.
 _UPSERT_PROCESSING_SQL = """
-INSERT INTO document_uploads
-    (file_hash, original_filename, content_type, status, failure_reason,
+INSERT INTO documents
+    (org_id, file_hash, original_filename, content_type, status, failure_reason,
      chunk_count, uploaded_at, completed_at)
-VALUES (%s, %s, %s, 'processing', NULL, NULL, %s, NULL)
-ON CONFLICT (file_hash) DO UPDATE SET
+VALUES (%s, %s, %s, %s, 'processing', NULL, NULL, %s, NULL)
+ON CONFLICT (org_id, file_hash) DO UPDATE SET
     original_filename = EXCLUDED.original_filename,
     content_type = EXCLUDED.content_type,
     status = 'processing',
     failure_reason = NULL,
     chunk_count = NULL,
     completed_at = NULL
-RETURNING uploaded_at
+RETURNING document_id, uploaded_at
 """
 
 _MARK_COMPLETED_SQL = (
-    "UPDATE document_uploads SET status = 'completed', chunk_count = %s, "
-    "completed_at = %s WHERE file_hash = %s"
+    "UPDATE documents SET status = 'completed', chunk_count = %s, "
+    "completed_at = %s WHERE document_id = %s"
 )
-_MARK_FAILED_SQL = (
-    "UPDATE document_uploads SET status = 'failed', failure_reason = %s WHERE file_hash = %s"
-)
+_MARK_FAILED_SQL = "UPDATE documents SET status = 'failed', failure_reason = %s WHERE document_id = %s"
+
+
+def _audit_upload(conn, org_id: UUID, document_id, file_hash: str, status: str) -> None:
+    """`doc.upload` audit row, payload exactly as DECISIONS #181/§15 names
+    it. Runs inside the caller's transaction, so the audit row and the
+    ledger write commit (or roll back) together."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT audit_write('doc.upload', 'document', %s, %s, %s)",
+            (
+                str(document_id),
+                org_id,
+                Jsonb(
+                    {
+                        "document_id": str(document_id),
+                        "org_id": str(org_id),
+                        "file_hash": file_hash,
+                        "status": status,
+                    }
+                ),
+            ),
+        )
 
 
 def _determine_kind(filename: str | None, content_type: str | None) -> str | None:
@@ -177,16 +244,17 @@ def _determine_kind(filename: str | None, content_type: str | None) -> str | Non
 
 
 @router.post(
-    "/documents/upload",
+    "/orgs/{org_id}/documents/upload",
     response_model=DocumentUploadResponse,
     status_code=202,
 )
 async def upload_document(
+    org_id: UUID,
     request: Request,
     background_tasks: BackgroundTasks,
     response: Response,
     file: UploadFile = File(...),
-    ctx: AuthContext = Depends(get_auth_context),
+    ctx: AuthContext = Depends(require_org_admin),
 ) -> DocumentUploadResponse:
     conn = ctx.conn
     # api-review pre-commit finding (DECISIONS #114): reject an
@@ -236,15 +304,18 @@ async def upload_document(
         # write (chunk_id ON CONFLICT already made the write side safe).
         # Transaction-scoped: a second request for the same file_hash
         # blocks here until the first's transaction commits, then reads
-        # whatever state the first one just left behind.
+        # whatever state the first one just left behind. Keyed on
+        # file_hash alone, not (org_id, file_hash) — see module docstring
+        # (C5's stated, not-yet-done rekey).
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", (file_hash,))
-            cur.execute(_SELECT_UPLOAD_SQL, (file_hash,))
+            cur.execute(_SELECT_UPLOAD_SQL, (org_id, file_hash))
             existing = cur.fetchone()
 
         previous_failure_reason: str | None = None
         if existing is not None:
             (
+                document_id,
                 status,
                 original_filename,
                 chunk_count,
@@ -253,10 +324,15 @@ async def upload_document(
                 failure_reason,
             ) = existing
             if status == "completed":
+                # A short-circuited re-upload is still an upload attempt by
+                # a named person — audited like the processing path, same
+                # payload shape, before the commit that releases the lock.
+                _audit_upload(conn, org_id, document_id, file_hash, "completed")
                 conn.commit()  # release the advisory lock — no more writes this request
                 logger.info(
-                    "upload file_hash=%s: already completed (%d chunks) — short-circuit, "
+                    "upload org_id=%s file_hash=%s: already completed (%d chunks) — short-circuit, "
                     "no reprocessing",
+                    org_id,
                     file_hash,
                     chunk_count,
                 )
@@ -282,26 +358,42 @@ async def upload_document(
         with conn.cursor() as cur:
             cur.execute(
                 _UPSERT_PROCESSING_SQL,
-                (file_hash, filename, content_type, datetime.now(timezone.utc)),
+                (org_id, file_hash, filename, content_type, datetime.now(timezone.utc)),
             )
-            (uploaded_at,) = cur.fetchone()
+            document_id, uploaded_at = cur.fetchone()
+        _audit_upload(conn, org_id, document_id, file_hash, "processing")
         conn.commit()
     except Exception as exc:
         try:
             conn.rollback()
         except Exception as rollback_exc:
             logger.error(
-                "upload file_hash=%s: rollback failed after pre-check/upsert error: %s",
+                "upload org_id=%s file_hash=%s: rollback failed after pre-check/upsert error: %s",
+                org_id,
                 file_hash,
                 rollback_exc,
             )
-        logger.error("upload file_hash=%s: database error during pre-check/upsert: %s", file_hash, exc)
+        logger.error(
+            "upload org_id=%s file_hash=%s: database error during pre-check/upsert: %s",
+            org_id,
+            file_hash,
+            exc,
+        )
         raise HTTPException(
             status_code=500,
             detail="An internal error occurred. Please try again later.",
         ) from exc
 
-    background_tasks.add_task(_process_upload_background, file_hash, raw_bytes, filename, kind)
+    background_tasks.add_task(
+        _process_upload_background,
+        org_id,
+        ctx.principal,
+        document_id,
+        file_hash,
+        raw_bytes,
+        filename,
+        kind,
+    )
 
     response.status_code = 202
     return DocumentUploadResponse(
@@ -315,7 +407,15 @@ async def upload_document(
     )
 
 
-def _process_upload_background(file_hash: str, raw_bytes: bytes, filename: str, kind: str) -> None:
+def _process_upload_background(
+    org_id: UUID,
+    principal: Principal,
+    document_id,
+    file_hash: str,
+    raw_bytes: bytes,
+    filename: str,
+    kind: str,
+) -> None:
     """Runs after the HTTP response is already sent (FastAPI
     BackgroundTasks). Owns its OWN DB connection — never reuses the
     request-scoped one from upload_document(), since that connection is
@@ -323,6 +423,15 @@ def _process_upload_background(file_hash: str, raw_bytes: bytes, filename: str, 
     ends, and this task's lifetime is not guaranteed to nest inside that
     teardown. The OpenAI client IS safely reused (see
     app/api/dependencies.py's module-level singleton reasoning).
+
+    Identity (Phase C layer C3, review HIGH-2, fixed here): calls
+    set_acting_user(conn, principal) on this own connection BEFORE any
+    write — without it, migration 0008's RLS would reject every chunk/
+    document INSERT from this path outright (no acting user -> app_actor()
+    NULL -> WITH CHECK false). `principal` is the SAME one
+    require_org_admin already verified is org_admin of org_id at schedule
+    time; this is a direct reconstruction of that already-proven identity,
+    not a fresh, unverified claim.
 
     Best-effort cleanup on failure (.claude/rules/data.md): rolls back the
     open transaction, then makes its own separate best-effort attempt to
@@ -335,10 +444,13 @@ def _process_upload_background(file_hash: str, raw_bytes: bytes, filename: str, 
     conn = get_connection()
     client = get_openai_client()
     try:
+        set_acting_user(conn, principal)
         chunks = chunk_uploaded_document(
-            raw_bytes, filename=filename, file_hash=file_hash, kind=kind
+            raw_bytes, filename=filename, file_hash=file_hash, kind=kind, org_id=str(org_id)
         )
-        result = embed_and_insert_chunks(conn, client, chunks)
+        result = embed_and_insert_chunks(
+            conn, client, chunks, org_id=str(org_id), document_id=str(document_id)
+        )
         if result.failed:
             # Fail loud rather than silently marking 'completed' with a
             # partial corpus (.claude/rules/data.md) — e.g. a single
@@ -355,29 +467,42 @@ def _process_upload_background(file_hash: str, raw_bytes: bytes, filename: str, 
             )
 
         with conn.cursor() as cur:
-            cur.execute(_MARK_COMPLETED_SQL, (len(chunks), datetime.now(timezone.utc), file_hash))
+            cur.execute(_MARK_COMPLETED_SQL, (len(chunks), datetime.now(timezone.utc), document_id))
+            # Under RLS a vanished/foreign row (e.g. the uploader's
+            # org_admin membership was revoked mid-task) matches zero rows
+            # silently — never log "completed" for an update that didn't land.
+            if cur.rowcount != 1:
+                raise RuntimeError(f"completion update matched {cur.rowcount} documents rows, expected 1")
         conn.commit()
-        logger.info("upload file_hash=%s: completed, %d chunk(s)", file_hash, len(chunks))
+        logger.info(
+            "upload org_id=%s file_hash=%s: completed, %d chunk(s)", org_id, file_hash, len(chunks)
+        )
     except Exception as exc:
         try:
             conn.rollback()
         except Exception as rollback_exc:
             logger.error(
-                "upload file_hash=%s: rollback failed after processing failure: %s",
+                "upload org_id=%s file_hash=%s: rollback failed after processing failure: %s",
+                org_id,
                 file_hash,
                 rollback_exc,
             )
         failure_reason = f"{type(exc).__name__}: {exc}"
-        logger.error("upload file_hash=%s: processing failed: %s", file_hash, failure_reason)
+        logger.error(
+            "upload org_id=%s file_hash=%s: processing failed: %s", org_id, file_hash, failure_reason
+        )
         try:
             with conn.cursor() as cur:
-                cur.execute(_MARK_FAILED_SQL, (failure_reason, file_hash))
+                cur.execute(_MARK_FAILED_SQL, (failure_reason, document_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError(f"failure update matched {cur.rowcount} documents rows, expected 1")
             conn.commit()
         except Exception as mark_failed_exc:
             logger.error(
-                "upload file_hash=%s: failed to persist failure status (row may be "
+                "upload org_id=%s file_hash=%s: failed to persist failure status (row may be "
                 "stuck at 'processing' until the next identical-hash retry re-upserts "
                 "it): %s",
+                org_id,
                 file_hash,
                 mark_failed_exc,
             )

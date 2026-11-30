@@ -4,6 +4,17 @@ OpenAI side is still faked (a MagicMock client, same approach as
 tests/embeddings/test_client.py) — this suite's job is to verify the
 DB/idempotency/partial-failure behavior, not to re-verify the embeddings
 client itself.
+
+Org-scoped (Phase C layer C1/C3, DECISIONS #181): `chunks.org_id`/
+`document_id` are required (migration 0007) and, under migration 0008's
+RLS, every write needs a real `org_admin` identity, not an unidentified
+`app_runtime` connection. This suite's own point is pipeline/idempotency
+logic, not tenancy — so `tenant` (tests/conftest.py) bootstraps ONE real org + one
+real org_admin + one real `documents` row once per test (via the
+privileged role, same pattern as tests/db/test_tenancy.py/
+test_vault_rls.py) and yields a connection already identified as that
+org_admin, plus the org_id/document_id every embed_and_insert_chunk(s)
+call now requires explicitly.
 """
 
 from __future__ import annotations
@@ -15,6 +26,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from app.chunking.base import Chunk, make_chunk_id
+from app.db.connection import get_connection
 from app.provenance import Attribution
 from app.embeddings.client import EMBEDDING_DIMENSIONS
 from app.embeddings.pipeline import (
@@ -58,19 +70,23 @@ def _make_chunk(identity_suffix: str, text: str = "some real chunk text") -> Chu
 # --- Pre-check / idempotency ------------------------------------------------
 
 
-def test_chunk_already_embedded_false_for_unseen_chunk_id(db_conn):
-    assert chunk_already_embedded(db_conn, "does-not-exist") is False
+def test_chunk_already_embedded_false_for_unseen_chunk_id(tenant):
+    assert chunk_already_embedded(tenant.conn, "does-not-exist") is False
 
 
-def test_embed_and_insert_chunk_skips_and_makes_no_api_call_when_chunk_id_exists(db_conn):
+def test_embed_and_insert_chunk_skips_and_makes_no_api_call_when_chunk_id_exists(tenant):
     chunk = _make_chunk("skip-test")
     client = _fake_client(return_value=_fake_response(_valid_embedding()))
 
-    first = embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+    first = embed_and_insert_chunk(
+        tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
     assert first == "inserted"
     assert client.embeddings.create.call_count == 1
 
-    second = embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+    second = embed_and_insert_chunk(
+        tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
     assert second == "skipped"
     # No second API call — the whole point of the pre-check per
     # .claude/rules/deploy.md's idempotency-key-before-external-write rule.
@@ -80,7 +96,7 @@ def test_embed_and_insert_chunk_skips_and_makes_no_api_call_when_chunk_id_exists
 # --- Content-staleness (DECISIONS #154): same chunk_id, changed text ------
 
 
-def test_embed_and_insert_chunk_reembeds_and_updates_in_place_when_text_changes(db_conn):
+def test_embed_and_insert_chunk_reembeds_and_updates_in_place_when_text_changes(tenant):
     """The real scenario DECISIONS #154 exists to fix: a source recrawl
     produces the SAME chunk_id (identity unchanged — chunk_id is never
     derived from body text, app/chunking/base.py) but genuinely DIFFERENT
@@ -115,17 +131,21 @@ def test_embed_and_insert_chunk_reembeds_and_updates_in_place_when_text_changes(
         ]
     )
 
-    first = embed_and_insert_chunk(db_conn, client, original, commit=False)
+    first = embed_and_insert_chunk(
+        tenant.conn, client, original, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
     assert first == "inserted"
     assert client.embeddings.create.call_count == 1
 
-    second = embed_and_insert_chunk(db_conn, client, revised, commit=False)
+    second = embed_and_insert_chunk(
+        tenant.conn, client, revised, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
     assert second == "updated"
     # A real second embed call was paid for — the content genuinely
     # changed, this is NOT the free skip path.
     assert client.embeddings.create.call_count == 2
 
-    with db_conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute(
             "SELECT chunk_text, content_hash FROM chunks WHERE chunk_id = %s", (chunk_id,)
         )
@@ -134,13 +154,13 @@ def test_embed_and_insert_chunk_reembeds_and_updates_in_place_when_text_changes(
     assert chunk_text == "the grant is worth $12,500"
     assert content_hash == compute_content_hash("the grant is worth $12,500")
 
-    with db_conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM chunks WHERE chunk_id = %s", (chunk_id,))
         (row_count,) = cur.fetchone()
     assert row_count == 1
 
 
-def test_embed_and_insert_chunk_skips_when_content_genuinely_unchanged(db_conn):
+def test_embed_and_insert_chunk_skips_when_content_genuinely_unchanged(tenant):
     """The other real branch DECISIONS #154 must not break: a chunk_id
     that already exists AND whose text is byte-identical to what's
     already stored must still skip with zero API calls — this is the
@@ -149,7 +169,9 @@ def test_embed_and_insert_chunk_skips_when_content_genuinely_unchanged(db_conn):
     chunk = _make_chunk("unchanged-test", text="this text never changes")
     client = _fake_client(return_value=_fake_response(_valid_embedding()))
 
-    first = embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+    first = embed_and_insert_chunk(
+        tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
     assert first == "inserted"
 
     # A fresh Chunk object, same identity AND same text (exactly what a
@@ -157,13 +179,20 @@ def test_embed_and_insert_chunk_skips_when_content_genuinely_unchanged(db_conn):
     # Python object, to prove this is a real content comparison, not an
     # object-identity shortcut.
     same_content_again = _make_chunk("unchanged-test", text="this text never changes")
-    second = embed_and_insert_chunk(db_conn, client, same_content_again, commit=False)
+    second = embed_and_insert_chunk(
+        tenant.conn,
+        client,
+        same_content_again,
+        org_id=tenant.org_id,
+        document_id=tenant.document_id,
+        commit=False,
+    )
     assert second == "skipped"
     assert client.embeddings.create.call_count == 1
 
 
 def test_embed_and_insert_chunk_reembeds_a_row_with_null_content_hash_even_if_text_matches(
-    db_conn, monkeypatch
+    tenant, monkeypatch
 ):
     """Real, disclosed transition-state behavior (DECISIONS #154): a row
     written before scripts/backfill_content_hash.py has reached it carries
@@ -193,11 +222,13 @@ def test_embed_and_insert_chunk_reembeds_a_row_with_null_content_hash_even_if_te
     )
 
     client = _fake_client(return_value=_fake_response(_valid_embedding()))
-    outcome = embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+    outcome = embed_and_insert_chunk(
+        tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
 
     assert outcome == "updated"
     assert client.embeddings.create.call_count == 1
-    with db_conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute("SELECT content_hash FROM chunks WHERE chunk_id = %s", (chunk.chunk_id,))
         (content_hash,) = cur.fetchone()
     assert content_hash == compute_content_hash("pre-existing text")
@@ -213,10 +244,10 @@ def test_advisory_lock_serializes_concurrent_sessions_on_the_same_key():
     before the check. This test proves the primitive itself actually
     blocks a second, independent session on the same key until the first
     session's transaction ends — not just that the SQL is valid syntax
-    (every other test in this file already proves that by passing)."""
+    (every other test in this file already proves that by passing).
+    No tenancy/RLS involved at all (a bare advisory lock, no table
+    touched) — uses a plain get_connection(), not `tenant`."""
     import threading
-
-    from app.db.connection import get_connection
 
     key = "advisory-lock-serialization-test-key"
     lock_sql = "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)"
@@ -253,18 +284,20 @@ def test_advisory_lock_serializes_concurrent_sessions_on_the_same_key():
 # --- Insert correctness: every Chunk field lands in the right column -------
 
 
-def test_embed_and_insert_chunk_persists_all_fields(db_conn):
+def test_embed_and_insert_chunk_persists_all_fields(tenant):
     chunk = _make_chunk("full-fields", text="the real text to embed")
     embedding = _valid_embedding(0.25)
     client = _fake_client(return_value=_fake_response(embedding))
 
-    outcome = embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+    outcome = embed_and_insert_chunk(
+        tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+    )
     assert outcome == "inserted"
 
-    with db_conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute(
-            "SELECT chunk_id, doc_type, chunk_text, content_hash, section_label, "
-            "source_url, published_date, retrieval_timestamp, start_seconds, "
+            "SELECT chunk_id, doc_type, org_id, document_id, chunk_text, content_hash, "
+            "section_label, source_url, published_date, retrieval_timestamp, start_seconds, "
             "end_seconds, embedding, embedding_model, embedded_at FROM chunks "
             "WHERE chunk_id = %s",
             (chunk.chunk_id,),
@@ -275,6 +308,8 @@ def test_embed_and_insert_chunk_persists_all_fields(db_conn):
     (
         chunk_id,
         doc_type,
+        org_id_col,
+        document_id_col,
         chunk_text,
         content_hash,
         section_label,
@@ -290,6 +325,8 @@ def test_embed_and_insert_chunk_persists_all_fields(db_conn):
 
     assert chunk_id == chunk.chunk_id
     assert doc_type == "test_doc_type"
+    assert str(org_id_col) == tenant.org_id
+    assert str(document_id_col) == tenant.document_id
     assert chunk_text == "the real text to embed"
     assert content_hash == compute_content_hash("the real text to embed")
     assert section_label == chunk.section_label
@@ -306,42 +343,46 @@ def test_embed_and_insert_chunk_persists_all_fields(db_conn):
 # --- Upsert semantics at the SQL layer (defensive: a concurrent re-run) ----
 
 
-def test_insert_chunk_row_on_conflict_updates_text(db_conn):
+def test_insert_chunk_row_on_conflict_updates_text(tenant):
     chunk = _make_chunk("upsert-test", text="original text")
     _insert_chunk_row(
-        db_conn,
+        tenant.conn,
         chunk,
         _valid_embedding(0.1),
         "text-embedding-3-small",
         datetime.now(timezone.utc),
         compute_content_hash("original text"),
+        tenant.org_id,
+        tenant.document_id,
     )
 
     updated_chunk = _make_chunk("upsert-test", text="revised text")
     assert updated_chunk.chunk_id == chunk.chunk_id
     _insert_chunk_row(
-        db_conn,
+        tenant.conn,
         updated_chunk,
         _valid_embedding(0.9),
         "text-embedding-3-small",
         datetime.now(timezone.utc),
         compute_content_hash("revised text"),
+        tenant.org_id,
+        tenant.document_id,
     )
 
-    with db_conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute(
             "SELECT chunk_text, content_hash FROM chunks WHERE chunk_id = %s", (chunk.chunk_id,)
         )
         chunk_text, content_hash = cur.fetchone()
     assert chunk_text == "revised text"
     assert content_hash == compute_content_hash("revised text")
-    db_conn.rollback()
+    tenant.conn.rollback()
 
 
 # --- Partial-failure handling: embed succeeds, DB write fails --------------
 
 
-def test_db_failure_after_successful_embed_rolls_back_and_reraises_original(db_conn, monkeypatch):
+def test_db_failure_after_successful_embed_rolls_back_and_reraises_original(tenant, monkeypatch):
     chunk = _make_chunk("db-fail-test")
     client = _fake_client(return_value=_fake_response(_valid_embedding()))
 
@@ -351,19 +392,21 @@ def test_db_failure_after_successful_embed_rolls_back_and_reraises_original(db_c
     monkeypatch.setattr("app.embeddings.pipeline._insert_chunk_row", _boom)
 
     with pytest.raises(RuntimeError, match="simulated DB write failure"):
-        embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+        embed_and_insert_chunk(
+            tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+        )
 
     # The connection must still be usable after the pipeline's own
     # rollback() — proves this isn't left in Postgres's "current
     # transaction is aborted" state.
-    with db_conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute("SELECT 1")
         assert cur.fetchone() == (1,)
 
-    assert chunk_already_embedded(db_conn, chunk.chunk_id) is False
+    assert chunk_already_embedded(tenant.conn, chunk.chunk_id) is False
 
 
-def test_rollback_failure_does_not_mask_the_original_error(db_conn, monkeypatch):
+def test_rollback_failure_does_not_mask_the_original_error(tenant, monkeypatch):
     chunk = _make_chunk("rollback-fail-test")
     client = _fake_client(return_value=_fake_response(_valid_embedding()))
 
@@ -374,18 +417,20 @@ def test_rollback_failure_does_not_mask_the_original_error(db_conn, monkeypatch)
         raise RuntimeError("rollback itself also failed")
 
     monkeypatch.setattr("app.embeddings.pipeline._insert_chunk_row", _boom_insert)
-    monkeypatch.setattr(db_conn, "rollback", _boom_rollback)
+    monkeypatch.setattr(tenant.conn, "rollback", _boom_rollback)
 
     # .claude/rules/data.md: best-effort cleanup, but always surface the
     # ORIGINAL error, not a failure encountered while cleaning up.
     with pytest.raises(ValueError, match="original DB error"):
-        embed_and_insert_chunk(db_conn, client, chunk, commit=False)
+        embed_and_insert_chunk(
+            tenant.conn, client, chunk, org_id=tenant.org_id, document_id=tenant.document_id, commit=False
+        )
 
 
 # --- Batch behavior: one bad chunk doesn't abort the rest -------------------
 
 
-def test_embed_and_insert_chunks_batch_continues_past_one_failure(db_conn):
+def test_embed_and_insert_chunks_batch_continues_past_one_failure(tenant):
     good_chunk_1 = _make_chunk("batch-good-1", text="good chunk one text")
     bad_chunk = _make_chunk("batch-bad", text="this chunk's embed call always fails")
     good_chunk_2 = _make_chunk("batch-good-2", text="good chunk two text")
@@ -400,7 +445,13 @@ def test_embed_and_insert_chunks_batch_continues_past_one_failure(db_conn):
     client.embeddings.create = MagicMock(side_effect=_create)
 
     try:
-        result = embed_and_insert_chunks(db_conn, client, [good_chunk_1, bad_chunk, good_chunk_2])
+        result = embed_and_insert_chunks(
+            tenant.conn,
+            client,
+            [good_chunk_1, bad_chunk, good_chunk_2],
+            org_id=tenant.org_id,
+            document_id=tenant.document_id,
+        )
 
         assert result.inserted == 2
         assert result.failed == 1
@@ -408,19 +459,19 @@ def test_embed_and_insert_chunks_batch_continues_past_one_failure(db_conn):
         assert result.failed_chunk_ids == (bad_chunk.chunk_id,)
         assert result.total == 3
 
-        assert chunk_already_embedded(db_conn, good_chunk_1.chunk_id) is True
-        assert chunk_already_embedded(db_conn, good_chunk_2.chunk_id) is True
-        assert chunk_already_embedded(db_conn, bad_chunk.chunk_id) is False
+        assert chunk_already_embedded(tenant.conn, good_chunk_1.chunk_id) is True
+        assert chunk_already_embedded(tenant.conn, good_chunk_2.chunk_id) is True
+        assert chunk_already_embedded(tenant.conn, bad_chunk.chunk_id) is False
     finally:
         # Batch calls commit per-chunk (default commit=True) — clean up the
-        # two real commits this test made, since this suite's rollback-at-
-        # teardown convention only covers uncommitted work. In `finally` so
-        # an assertion failure above still doesn't leave permanent junk
-        # rows in the shared dev DB (which would skew
-        # chunk_already_embedded on the next run).
-        with db_conn.cursor() as cur:
+        # two real commits this test made, since the `tenant` fixture's own
+        # teardown deletes by org_id anyway, but doing it here too (in
+        # `finally`) keeps this test's own intent explicit and guards
+        # against an assertion failure above still leaving rows that would
+        # skew chunk_already_embedded on a later test in the same run.
+        with tenant.conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM chunks WHERE chunk_id IN (%s, %s)",
                 (good_chunk_1.chunk_id, good_chunk_2.chunk_id),
             )
-        db_conn.commit()
+        tenant.conn.commit()

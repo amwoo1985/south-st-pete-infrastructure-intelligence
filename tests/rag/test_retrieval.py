@@ -62,7 +62,7 @@ def _unit_vector(angle_degrees: float) -> list[float]:
 
 
 def _insert_chunk(
-    conn,
+    tenant,
     *,
     chunk_id: str,
     embedding: list[float],
@@ -76,6 +76,8 @@ def _insert_chunk(
     values = (
         chunk_id,
         doc_type,
+        tenant.org_id,
+        tenant.document_id,
         chunk_text,
         compute_content_hash(chunk_text),
         section_label,
@@ -88,33 +90,33 @@ def _insert_chunk(
         "text-embedding-3-small",
         now,
     )
-    with conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute(_INSERT_SQL, values)
 
 
-def _retrieve(db_conn, monkeypatch, query_vector=QUERY_VECTOR, **kwargs):
+def _retrieve(tenant, monkeypatch, query_vector=QUERY_VECTOR, **kwargs):
     monkeypatch.setattr(
         "app.rag.retrieval.get_embedding", lambda client, text: query_vector
     )
-    return retrieve(db_conn, MagicMock(), "irrelevant test query text", **kwargs)
+    return retrieve(tenant.conn, MagicMock(), "irrelevant test query text", **kwargs)
 
 
 # --- Relevance threshold -----------------------------------------------
 
 
-def test_threshold_keeps_above_and_drops_below(db_conn, monkeypatch):
+def test_threshold_keeps_above_and_drops_below(tenant, monkeypatch):
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-above-threshold",
         embedding=_controlled_vector(0.9, unique_dim=100),
     )
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-below-threshold",
         embedding=_controlled_vector(0.3, unique_dim=101),
     )
 
-    result = _retrieve(db_conn, monkeypatch, candidate_pool_size=10)
+    result = _retrieve(tenant, monkeypatch, candidate_pool_size=10)
 
     chunk_ids = {c.chunk_id for c in result.chunks}
     assert "rag-test-above-threshold" in chunk_ids
@@ -124,9 +126,9 @@ def test_threshold_keeps_above_and_drops_below(db_conn, monkeypatch):
     assert above.similarity == pytest.approx(0.9, abs=1e-6)
 
 
-def test_impossible_threshold_yields_empty_result(db_conn, monkeypatch):
+def test_impossible_threshold_yields_empty_result(tenant, monkeypatch):
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-empty-case",
         embedding=_controlled_vector(0.99, unique_dim=102),
     )
@@ -135,15 +137,15 @@ def test_impossible_threshold_yields_empty_result(db_conn, monkeypatch):
     # deterministic way to exercise the "nothing survives" path without
     # depending on the live 342-chunk corpus never coincidentally
     # matching a hand-picked vector above the real 0.5 default.
-    result = _retrieve(db_conn, monkeypatch, threshold=1.1, candidate_pool_size=10)
+    result = _retrieve(tenant, monkeypatch, threshold=1.1, candidate_pool_size=10)
 
     assert result.is_empty
     assert result.chunks == ()
 
 
-def test_full_citation_data_passed_through(db_conn, monkeypatch):
+def test_full_citation_data_passed_through(tenant, monkeypatch):
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-citation-fields",
         embedding=_controlled_vector(0.87, unique_dim=103),
         chunk_text="citation field passthrough check",
@@ -153,7 +155,7 @@ def test_full_citation_data_passed_through(db_conn, monkeypatch):
         published_date=date(2026, 3, 4),
     )
 
-    result = _retrieve(db_conn, monkeypatch, candidate_pool_size=10)
+    result = _retrieve(tenant, monkeypatch, candidate_pool_size=10)
 
     match = next(c for c in result.chunks if c.chunk_id == "rag-test-citation-fields")
     assert isinstance(match, RetrievedChunk)
@@ -167,11 +169,11 @@ def test_full_citation_data_passed_through(db_conn, monkeypatch):
 # --- Deduplication -------------------------------------------------------
 
 
-def test_dedup_drops_near_duplicate_keeps_higher_ranked(db_conn, monkeypatch):
+def test_dedup_drops_near_duplicate_keeps_higher_ranked(tenant, monkeypatch):
     # angle ~25.84deg from the query -> cos == 0.9 similarity to query.
     angle_a = math.degrees(math.acos(0.9))
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-dedup-higher-rank",
         embedding=_unit_vector(angle_a),
     )
@@ -179,12 +181,12 @@ def test_dedup_drops_near_duplicate_keeps_higher_ranked(db_conn, monkeypatch):
     # threshold on its own, but cos(3 degrees) ~= 0.9986 similarity to
     # the chunk above -- a real near-duplicate pair under the 0.97 bar.
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-dedup-near-duplicate",
         embedding=_unit_vector(angle_a + 3),
     )
 
-    result = _retrieve(db_conn, monkeypatch, candidate_pool_size=10)
+    result = _retrieve(tenant, monkeypatch, candidate_pool_size=10)
 
     chunk_ids = {c.chunk_id for c in result.chunks}
     assert "rag-test-dedup-higher-rank" in chunk_ids
@@ -192,7 +194,7 @@ def test_dedup_drops_near_duplicate_keeps_higher_ranked(db_conn, monkeypatch):
     assert result.deduped_out >= 1
 
 
-def test_distinct_but_similar_chunks_both_survive(db_conn, monkeypatch):
+def test_distinct_but_similar_chunks_both_survive(tenant, monkeypatch):
     """Mirrors DECISIONS #73's Pinellas HCD finding: two real, distinct,
     similarly-scored (both above threshold) chunks that are NOT a
     near-duplicate pair of each other must both survive into context —
@@ -205,13 +207,13 @@ def test_distinct_but_similar_chunks_both_survive(db_conn, monkeypatch):
     assert math.cos(math.radians(angle_d - angle_a)) < 0.97
 
     _insert_chunk(
-        db_conn, chunk_id="rag-test-distinct-a", embedding=_unit_vector(angle_a)
+        tenant, chunk_id="rag-test-distinct-a", embedding=_unit_vector(angle_a)
     )
     _insert_chunk(
-        db_conn, chunk_id="rag-test-distinct-d", embedding=_unit_vector(angle_d)
+        tenant, chunk_id="rag-test-distinct-d", embedding=_unit_vector(angle_d)
     )
 
-    result = _retrieve(db_conn, monkeypatch, candidate_pool_size=10)
+    result = _retrieve(tenant, monkeypatch, candidate_pool_size=10)
 
     chunk_ids = {c.chunk_id for c in result.chunks}
     assert "rag-test-distinct-a" in chunk_ids
@@ -221,30 +223,30 @@ def test_distinct_but_similar_chunks_both_survive(db_conn, monkeypatch):
 # --- Token budget ---------------------------------------------------------
 
 
-def test_token_budget_stops_including_further_chunks(db_conn, monkeypatch):
+def test_token_budget_stops_including_further_chunks(tenant, monkeypatch):
     # ~2000 estimated tokens each (8000 chars / 4 chars-per-token).
     big_text = "x" * 8000
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-budget-1",
         embedding=_controlled_vector(0.9, unique_dim=110),
         chunk_text=big_text,
     )
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-budget-2",
         embedding=_controlled_vector(0.85, unique_dim=111),
         chunk_text=big_text,
     )
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-budget-3",
         embedding=_controlled_vector(0.8, unique_dim=112),
         chunk_text=big_text,
     )
 
     result = _retrieve(
-        db_conn, monkeypatch, candidate_pool_size=10, max_context_tokens=3000
+        tenant, monkeypatch, candidate_pool_size=10, max_context_tokens=3000
     )
 
     chunk_ids = [c.chunk_id for c in result.chunks]
@@ -255,19 +257,19 @@ def test_token_budget_stops_including_further_chunks(db_conn, monkeypatch):
 
 
 def test_token_budget_always_keeps_at_least_one_chunk_even_if_oversized(
-    db_conn, monkeypatch
+    tenant, monkeypatch
 ):
     # ~5000 estimated tokens -- alone already over a 1000-token cap.
     oversized_text = "y" * 20000
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-test-budget-oversized",
         embedding=_controlled_vector(0.95, unique_dim=113),
         chunk_text=oversized_text,
     )
 
     result = _retrieve(
-        db_conn, monkeypatch, candidate_pool_size=10, max_context_tokens=1000
+        tenant, monkeypatch, candidate_pool_size=10, max_context_tokens=1000
     )
 
     chunk_ids = [c.chunk_id for c in result.chunks]
@@ -278,7 +280,7 @@ def test_token_budget_always_keeps_at_least_one_chunk_even_if_oversized(
 # --- get_embedding integration (not monkeypatched here) -------------------
 
 
-def test_retrieve_calls_get_embedding_with_client_and_query(db_conn, monkeypatch):
+def test_retrieve_calls_get_embedding_with_client_and_query(tenant, monkeypatch):
     captured = {}
 
     def _fake_get_embedding(client, text):
@@ -289,7 +291,7 @@ def test_retrieve_calls_get_embedding_with_client_and_query(db_conn, monkeypatch
     monkeypatch.setattr("app.rag.retrieval.get_embedding", _fake_get_embedding)
     fake_client = MagicMock()
 
-    retrieve(db_conn, fake_client, "what is the SHIP income limit?", candidate_pool_size=5)
+    retrieve(tenant.conn, fake_client, "what is the SHIP income limit?", candidate_pool_size=5)
 
     assert captured["client"] is fake_client
     assert captured["text"] == "what is the SHIP income limit?"

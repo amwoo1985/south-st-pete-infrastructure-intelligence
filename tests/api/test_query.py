@@ -1,4 +1,4 @@
-"""Tests for POST /query's exception -> HTTP status mapping
+"""Tests for POST /orgs/{org_id}/query's exception -> HTTP status mapping
 (app/api/query.py). answer_query() itself is mocked to raise each typed
 exception directly (never a real OpenAI call in this file — DECISIONS
 #72/#90's mocking discipline) so this exercises only the mapping logic,
@@ -15,6 +15,22 @@ from app.embeddings.client import EmbeddingInputTooLargeError, EmbeddingValidati
 from app.rag.generation import GenerationValidationError, UngroundedAnswerError
 
 _REQUEST = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+
+
+def _search_audits(tenant) -> list[dict]:
+    """query.search rows for this tenant's org, attributed to its org_admin.
+    The question text must never be in the payload (DECISIONS #181)."""
+    with tenant._admin.cursor() as cur:
+        cur.execute(
+            "SELECT actor_user_id, detail FROM audit_log WHERE action = 'query.search' AND org_id = %s "
+            "ORDER BY audit_id",
+            (tenant.org_id,),
+        )
+        rows = cur.fetchall()
+    tenant._admin.commit()
+    assert all(actor == tenant.principal.user_id for actor, _ in rows)
+    assert not any("question" in d or "What is the CBA?" in str(d) for _, d in rows)
+    return [d for _, d in rows]
 
 
 def _raise(exc: Exception):
@@ -56,10 +72,14 @@ def _raise(exc: Exception):
         (RuntimeError("something truly unexpected"), 500),
     ],
 )
-def test_query_exception_maps_to_expected_status(client, monkeypatch, exc, expected_status):
+def test_query_exception_maps_to_expected_status(client, tenant, monkeypatch, exc, expected_status):
     monkeypatch.setattr("app.api.query.answer_query", _raise(exc))
-    resp = client.post("/query", json={"question": "What is the CBA?"})
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "What is the CBA?"})
     assert resp.status_code == expected_status
+    # A refused search still read (or tried to read) org content -- audited.
+    [audit] = _search_audits(tenant)
+    assert audit["outcome"] == str(expected_status)
+    assert audit["org_id"] == tenant.org_id
     body = resp.json()
     assert "detail" in body
     # Never leak the raw internal exception message into the response body
@@ -67,7 +87,7 @@ def test_query_exception_maps_to_expected_status(client, monkeypatch, exc, expec
     assert str(exc) not in body["detail"]
 
 
-def test_ungrounded_answer_error_returns_clean_not_in_corpus_response(client, monkeypatch):
+def test_ungrounded_answer_error_returns_clean_not_in_corpus_response(client, tenant, monkeypatch):
     # DECISIONS #144: exhausting the bounded corrective retry
     # (DECISIONS #143) used to map to a 502. It now returns
     # not_in_corpus=True instead, per .claude/rules/rag.md ("the response
@@ -85,7 +105,7 @@ def test_ungrounded_answer_error_returns_clean_not_in_corpus_response(client, mo
         "app.api.query.answer_query",
         _raise(UngroundedAnswerError("no valid citations survived after retry")),
     )
-    resp = client.post("/query", json={"question": "What is the CBA?"})
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "What is the CBA?"})
     assert resp.status_code == 200
     body = resp.json()
     assert body["not_in_corpus"] is True
@@ -96,40 +116,43 @@ def test_ungrounded_answer_error_returns_clean_not_in_corpus_response(client, mo
     # mapped exception in this module, even though this path isn't an
     # HTTPException.
     assert "no valid citations survived after retry" not in resp.text
+    # Still a search by a named person — audited, nothing cited.
+    assert _search_audits(tenant) == [
+        {"org_id": tenant.org_id, "chunk_ids": [], "not_in_corpus": True, "outcome": "ungrounded", "source": "api"}
+    ]
 
 
-def test_query_exception_detail_is_generic_not_raw_exception_text(client, monkeypatch):
+def test_query_exception_detail_is_generic_not_raw_exception_text(client, tenant, monkeypatch):
     secret_detail = "internal-implementation-detail-that-must-not-leak"
     monkeypatch.setattr(
         "app.api.query.answer_query", _raise(RuntimeError(secret_detail))
     )
-    resp = client.post("/query", json={"question": "What is the CBA?"})
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "What is the CBA?"})
     assert resp.status_code == 500
     assert secret_detail not in resp.text
 
 
-def test_blank_question_is_rejected_with_structured_422(client):
-    resp = client.post("/query", json={"question": "   "})
+def test_blank_question_is_rejected_with_structured_422(client, tenant):
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "   "})
     assert resp.status_code == 422
     body = resp.json()
     assert "detail" in body
     assert isinstance(body["detail"], list)  # field-level detail, not a bare string
 
 
-def test_empty_question_is_rejected_with_structured_422(client):
-    resp = client.post("/query", json={"question": ""})
+def test_empty_question_is_rejected_with_structured_422(client, tenant):
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": ""})
     assert resp.status_code == 422
 
 
-def test_oversized_question_is_rejected_with_structured_422(client):
-    resp = client.post("/query", json={"question": "x" * 2001})
+def test_oversized_question_is_rejected_with_structured_422(client, tenant):
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "x" * 2001})
     assert resp.status_code == 422
 
 
-def test_successful_query_returns_full_citation_attribution(client, monkeypatch):
+def test_successful_query_returns_full_citation_attribution(client, tenant, monkeypatch):
     from datetime import date, datetime, timezone
 
-    from app.db.connection import get_connection
     from app.db.schema import CHUNK_COLUMNS
     from app.embeddings.pipeline import compute_content_hash
     from app.rag.generation import GenerationResult
@@ -148,6 +171,8 @@ def test_successful_query_returns_full_citation_attribution(client, monkeypatch)
     values = {
         "chunk_id": chunk_id,
         "doc_type": "uploaded_document",
+        "org_id": tenant.org_id,
+        "document_id": tenant.document_id,
         "chunk_text": chunk_text,
         "content_hash": compute_content_hash(chunk_text),
         "section_label": "Section A",
@@ -162,17 +187,12 @@ def test_successful_query_returns_full_citation_attribution(client, monkeypatch)
     }
     cols = ", ".join(CHUNK_COLUMNS)
     placeholders = ", ".join(["%s"] * len(CHUNK_COLUMNS))
-    setup_conn = get_connection()
-    try:
-        with setup_conn.cursor() as cur:
-            cur.execute(
-                f"INSERT INTO chunks ({cols}) VALUES ({placeholders}) "
-                "ON CONFLICT (chunk_id) DO NOTHING",
-                tuple(values[c] for c in CHUNK_COLUMNS),
-            )
-        setup_conn.commit()
-    finally:
-        setup_conn.close()
+    with tenant.conn.cursor() as cur:
+        cur.execute(
+            f"INSERT INTO chunks ({cols}) VALUES ({placeholders})",
+            tuple(values[c] for c in CHUNK_COLUMNS),
+        )
+    tenant.conn.commit()
 
     retrieved = RetrievedChunk(
         chunk_id=chunk_id,
@@ -208,7 +228,7 @@ def test_successful_query_returns_full_citation_attribution(client, monkeypatch)
 
     monkeypatch.setattr("app.api.query.answer_query", _fake_answer_query)
 
-    resp = client.post("/query", json={"question": "What is the CBA?"})
+    resp = client.post(f"/orgs/{tenant.org_id}/query", json={"question": "What is the CBA?"})
     assert resp.status_code == 200
     body = resp.json()
     assert body["answer"] == "It's a community benefits agreement."
@@ -221,10 +241,11 @@ def test_successful_query_returns_full_citation_attribution(client, monkeypatch)
     assert citation["source_url"] == "upload://testhash"
     assert citation["published_date"] == "2026-01-01"
 
-    cleanup_conn = get_connection()
-    try:
-        with cleanup_conn.cursor() as cur:
-            cur.execute("DELETE FROM chunks WHERE chunk_id = %s", (chunk_id,))
-        cleanup_conn.commit()
-    finally:
-        cleanup_conn.close()
+    [detail] = _search_audits(tenant)
+    assert detail == {
+        "org_id": tenant.org_id,
+        "chunk_ids": [chunk_id],
+        "not_in_corpus": False,
+        "outcome": "answered",
+        "source": "api",
+    }

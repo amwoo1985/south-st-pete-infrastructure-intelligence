@@ -149,6 +149,14 @@ ON CONFLICT (chunk_id) DO UPDATE SET
     embedding_model = EXCLUDED.embedding_model,
     embedded_at = EXCLUDED.embedded_at
 """
+# org_id/document_id are deliberately NOT in the UPDATE SET above, same
+# treatment as chunk_id (the conflict target) itself: both are identity/
+# tenant tags, not content. chunk_id's own hash input already folds in
+# org_id (app/chunking/uploaded_document.py, migration 0007/DECISIONS
+# #181), so a real conflict on chunk_id can never legitimately carry a
+# different org_id than the row already has; document_id stays stable
+# across a retry too (app/api/documents.py's upsert reuses the same
+# documents row for a given (org_id, file_hash), never a fresh one).
 
 
 def _insert_chunk_row(
@@ -158,10 +166,14 @@ def _insert_chunk_row(
     embedding_model: str,
     embedded_at: datetime,
     content_hash: str,
+    org_id: str,
+    document_id: str,
 ) -> None:
     values = (
         chunk.chunk_id,
         chunk.doc_type,
+        org_id,
+        document_id,
         chunk.text,
         content_hash,
         chunk.section_label,
@@ -183,9 +195,21 @@ def embed_and_insert_chunk(
     client: openai.OpenAI,
     chunk: Chunk,
     *,
+    org_id: str,
+    document_id: str,
     commit: bool = True,
 ) -> ChunkOutcome:
-    """Embeds and upserts one Chunk. Returns "skipped" without any API call
+    """Embeds and upserts one Chunk. `org_id`/`document_id` (Phase C layer
+    C3, DECISIONS #181) are required, no default — every row in `chunks`
+    carries a tenant and a parent document since migration 0007, and
+    nothing here guesses either value on the caller's behalf. They are
+    NOT fields on `Chunk` itself (app/chunking/base.py is left
+    unchanged): `Chunk` is this codebase's one shared representation
+    across every chunker, and only the uploaded-document path currently
+    produces organization-scoped content, so the tenant tag is threaded
+    as an explicit parameter at the embedding-insert boundary instead of
+    widening a dataclass every future chunker would then have to satisfy
+    too. Returns "skipped" without any API call
     if chunk_id already has a row AND its stored content_hash matches this
     chunk's current text (DECISIONS #154). Returns "inserted" on success
     for a brand-new chunk_id, or "updated" on success for an existing
@@ -244,6 +268,8 @@ def embed_and_insert_chunk(
             EMBEDDING_MODEL,
             datetime.now(timezone.utc),
             new_content_hash,
+            org_id,
+            document_id,
         )
         if commit:
             conn.commit()
@@ -274,6 +300,9 @@ def embed_and_insert_chunks(
     conn: psycopg.Connection,
     client: openai.OpenAI,
     chunks: Iterable[Chunk],
+    *,
+    org_id: str,
+    document_id: str,
 ) -> PipelineResult:
     """Batch version: processes every chunk, continuing past individual
     failures (logged, counted) rather than letting one bad chunk abort an
@@ -301,7 +330,9 @@ def embed_and_insert_chunks(
 
     for chunk in chunks:
         try:
-            outcome = embed_and_insert_chunk(conn, client, chunk)
+            outcome = embed_and_insert_chunk(
+                conn, client, chunk, org_id=org_id, document_id=document_id
+            )
         except (psycopg.OperationalError, psycopg.InterfaceError):
             # Connection-level failure (dropped connection, server gone
             # away, etc) — NOT a per-chunk problem. Every remaining chunk
