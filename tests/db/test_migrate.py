@@ -123,6 +123,9 @@ def test_every_table_grants_runtime_role_row_access(mconn):
         "support_access_grants": {"SELECT", "INSERT"},
         "org_invitations": {"SELECT"},
         "audit_log": set(),
+        # 0010: INSERT/UPDATE are column-level, never document_id, so the
+        # database always picks it (DECISIONS #190).
+        "documents": {"SELECT", "DELETE"},
     }
     with mconn.cursor() as cur:
         cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")

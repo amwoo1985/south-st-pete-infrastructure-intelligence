@@ -2317,3 +2317,15 @@ Date: 2026-11-30
 CLAUDE.md's hard constraint said no real partner documents on a deployed instance "until Phase C's per-org retrieval scoping and its cross-org leak tests have shipped". Phase C's leak tests now pass on its branch, so "shipped" had become ambiguous. The constraint now says both gates in full: Phase C deployed to that instance, and that instance on HTTPS with a stable hostname (#162). Nothing is loosened: passing tests on a branch protect nobody while the live instance runs the Phase A build, which searches every org's documents.
 Why: design §15's C7 asks for this note once C6 passes, still separately gated on HTTPS.
 Date: 2026-11-30
+
+## #190 — A chunk's document must belong to the chunk's own org (migration 0010)
+
+0007 gave `chunks.document_id` a single-column foreign key. Foreign-key checks ignore RLS, so as org A's admin, a chunk pointing at org B's real `document_id` was accepted while a random id was refused. That's an existence oracle for B's ids, and it let A's row hang off B's document (blocking B from deleting it). No app path did this; it needed direct `app_runtime` SQL.
+- 0010 replaces it with a composite foreign key on `(document_id, org_id)`. Another org's document and a nonexistent one now fail with the same error, DETAIL included.
+- The same oracle also ran through `documents`' own primary key: `app_runtime` could insert or update a document with a `document_id` it chose, and a duplicate-key error meant "another org has this id". 0010 makes INSERT/UPDATE on `documents` column-level, never `document_id`, so the database always picks it. The app's writes never set it. UPDATE also leaves out `org_id`, `file_hash` and `uploaded_at`, so 0008's `documents` org_id trigger now guards privileged sessions only. **A column added to `documents` later needs its own explicit grant**, or the app's writes to it fail with "permission denied".
+- 0010 first refuses to run if any chunk is already filed under another org's document, rather than failing on a raw error that prints both ids.
+- A trigger makes `chunks.document_id` immutable, like 0008 did for `org_id` (same system-job escape hatch). The pipeline's upsert never sets it, so no app path changes.
+- Not added: a composite index on `chunks (document_id, org_id)`. Deleting a document checks chunks through 0009's `org_id` index plus a filter, and no app path deletes documents today.
+- **Still open, not closed by 0010:** `chunks`' primary key is `chunk_id` alone, and `chunk_id` is computed from the org, the file and the chunk's position. A probe with direct SQL that knows another org's `org_id` and holds a candidate file can compute its chunk ids and test, through a duplicate-key or RLS error, whether that org uploaded it. Fix: primary key `(org_id, chunk_id)` with `ON CONFLICT (org_id, chunk_id)`. Logged as a follow-up, not done here.
+Why: whole-branch review L1. Defence in depth for the same isolation Phase C exists for.
+Date: 2026-12-01

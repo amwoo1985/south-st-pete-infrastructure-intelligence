@@ -313,6 +313,23 @@ def test_background_upload_without_identity_is_rejected_by_rls(client, tenant, m
     assert total == 0
 
 
+def test_background_upload_failure_is_recorded_under_rls(client, tenant, mock_openai_client, monkeypatch):
+    # The mark-failed UPDATE runs as the identified uploader on app_runtime,
+    # under 0010's column grants: a failed upload must end 'failed' with a
+    # reason, not stuck in 'processing'.
+    def boom(*args, **kwargs):
+        raise RuntimeError("embedding service down")
+
+    monkeypatch.setattr("app.api.documents.embed_and_insert_chunks", boom)
+    content = b"Background failure test. Text whose embedding step will fail."
+    status, _, failure_reason, total, _ = _real_background_upload(
+        client, tenant, mock_openai_client, monkeypatch, content
+    )
+    assert status == "failed"
+    assert failure_reason
+    assert total == 0
+
+
 # --- Per-org upload lock (Phase C layer C5) ----------------------------------
 
 

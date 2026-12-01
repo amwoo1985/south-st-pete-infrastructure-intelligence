@@ -285,7 +285,10 @@ def test_dual_org_admin_cannot_reparent_a_document_across_orgs(runtime_password)
     `documents_org_id_immutable`/`chunks_org_id_immutable` triggers
     (migration 0008) close this independently of the RLS policy: the
     BEFORE UPDATE trigger fires first and refuses ANY org_id change,
-    regardless of which orgs the actor administers.
+    regardless of which orgs the actor administers. Since 0010, app_runtime
+    has no UPDATE on documents.org_id at all, so on documents the column
+    grant refuses first; the trigger is still the guard on chunks, and on
+    privileged sessions (tests/db/test_chunk_document_org.py covers both).
 
     Own minimal setup (not vault_world) — a single person who is
     genuinely org_admin of two REAL orgs, which vault_world's fixture
@@ -340,7 +343,11 @@ def test_dual_org_admin_cannot_reparent_a_document_across_orgs(runtime_password)
             )
         conn.commit()
 
-        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="org_id cannot change"):
+        # Since 0010, app_runtime has no UPDATE on documents.org_id at all,
+        # so the column grant refuses before 0008's trigger is reached. The
+        # trigger still guards chunks.org_id
+        # (tests/db/test_chunk_document_org.py).
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="permission denied for table documents"):
             with conn.cursor() as cur:
                 cur.execute("UPDATE documents SET org_id = %s WHERE org_id = %s", (org_ids["org_y"], org_ids["org_x"]))
         conn.rollback()
