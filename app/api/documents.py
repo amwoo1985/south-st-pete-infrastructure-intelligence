@@ -135,13 +135,13 @@ router = APIRouter()
 # page scans) while still bounding worst-case memory/parse time for a
 # single request.
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-# This check runs AFTER `await file.read()` has already materialized the
+# This check runs AFTER `file.file.read()` has already materialized the
 # full upload as one in-memory bytes object, so on its own it stops
 # oversized files from being parsed/chunked/embedded but does NOT stop a
 # client from forcing this process to buffer an arbitrarily large request
 # body first. `upload_document()` now checks the request's Content-Length
 # header (when the client sends one) and rejects before ever calling
-# `file.read()` — api-review pre-commit finding, DECISIONS #114 — which
+# `file.file.read()` — api-review pre-commit finding, DECISIONS #114 — which
 # closes the gap for any honest client. Still NOT a substitute for a hard
 # body-size limit one layer up (reverse proxy/ALB, before a request
 # reaches this app at all): a client that omits Content-Length or uses
@@ -256,7 +256,7 @@ def _determine_kind(filename: str | None, content_type: str | None) -> str | Non
     response_model=DocumentUploadResponse,
     status_code=202,
 )
-async def upload_document(
+def upload_document(
     org_id: UUID,
     request: Request,
     background_tasks: BackgroundTasks,
@@ -264,6 +264,12 @@ async def upload_document(
     file: UploadFile = File(...),
     ctx: AuthContext = Depends(require_org_admin),
 ) -> DocumentUploadResponse:
+    """Plain `def`, not `async def` (whole-branch review L3, DECISIONS
+    #191): every call below is blocking psycopg, including a wait on the
+    per-org advisory lock. On the event loop, a duplicate upload waiting
+    on that lock froze every other request on the worker, other orgs'
+    included. FastAPI runs a plain `def` route in its threadpool, so a
+    wait here holds one thread, not the loop. Same reasoning as /query."""
     conn = ctx.conn
     # api-review pre-commit finding (DECISIONS #114): reject an
     # honest-Content-Length oversized request BEFORE buffering it, not
@@ -282,7 +288,7 @@ async def upload_document(
             detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)}MB upload limit.",
         )
 
-    raw_bytes = await file.read()
+    raw_bytes = file.file.read()  # sync read: this route runs in the threadpool
 
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")

@@ -2329,3 +2329,12 @@ Date: 2026-11-30
 - **Still open, not closed by 0010:** `chunks`' primary key is `chunk_id` alone, and `chunk_id` is computed from the org, the file and the chunk's position. A probe with direct SQL that knows another org's `org_id` and holds a candidate file can compute its chunk ids and test, through a duplicate-key or RLS error, whether that org uploaded it. Fix: primary key `(org_id, chunk_id)` with `ON CONFLICT (org_id, chunk_id)`. Logged as a follow-up, not done here.
 Why: whole-branch review L1. Defence in depth for the same isolation Phase C exists for.
 Date: 2026-12-01
+
+## #191 — The upload route is a plain `def`, so a lock wait holds one thread, not the event loop
+
+`POST /orgs/{org_id}/documents/upload` was `async def`, but every database call in it is blocking psycopg, including the wait on its advisory lock, keyed on `(org_id, file_hash)` (#114, #185). On the event loop, a same-org duplicate upload waiting on that lock froze every other request on that worker, other orgs' included. A test reproduced it: with the lock held, `/health` didn't answer within 5 seconds. Now the route is a plain `def` and reads the file with `file.file.read()`. FastAPI runs it in its threadpool, the same as `/query`.
+- No new information leaks across orgs either way: the lock key includes the org (#185), so another org never waits on it. This was a noisy-neighbour slowdown, not a timing tell.
+- No other route is `async def`; `lifespan` is the only async function in `app/api`.
+- **Remaining, smaller risk:** the threadpool (anyio's default, 40 threads) is shared by every sync route and sync dependency, `get_auth_context` and `/health` included. About 40 same-org duplicate uploads waiting at once would still starve the worker. That takes an org admin flooding their own uploads, and the lock is held only for the first upload's short transaction (embedding runs later, in the background), so it's accepted at this scale. If it ever matters, a `SET LOCAL lock_timeout` before the lock would bound the wait (not tested here).
+Why: whole-branch review L3.
+Date: 2026-12-01

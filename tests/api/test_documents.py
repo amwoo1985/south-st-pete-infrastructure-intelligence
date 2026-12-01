@@ -435,3 +435,42 @@ def test_same_org_identical_upload_still_waits_for_the_first(client, tenant, moc
     assert waited, "a same-org identical upload never waited on the in-flight one's lock"
     assert not t.is_alive()
     assert _response(result).status_code == 202
+
+
+
+# --- An upload waiting on its lock doesn't stall the worker (review L3) ------
+
+
+def test_an_upload_waiting_on_its_lock_does_not_stall_other_requests(client, tenant, mock_background):
+    # Whole-branch review L3, DECISIONS #191: the upload route makes
+    # blocking psycopg calls, including a wait on its advisory lock. As an
+    # `async def` route those ran on the event loop, so a same-org duplicate
+    # upload waiting on the lock froze every other request on the worker,
+    # other orgs' included. As a plain `def` it runs in the threadpool and
+    # the loop stays free.
+    import threading
+
+    content = b"Duplicate upload that will wait on the lock."
+    file_hash = hashlib.sha256(content).hexdigest()
+    holder = _hold_upload_lock(tenant, tenant.org_id, file_hash)
+    health = {}
+    t = h = None
+    try:
+        t, result = _post_in_thread(client, _url(tenant), content)
+        assert _watch(tenant, t, until_waiting=True), "the duplicate upload never waited on the lock"
+
+        h = threading.Thread(target=lambda: health.setdefault("resp", client.get("/health")))
+        h.start()
+        # Generous: the bug is "/health never answers until the lock is
+        # released", so a long wait costs no sensitivity, only CI flakiness.
+        h.join(timeout=15)
+        answered_while_upload_waited = not h.is_alive() and t.is_alive()
+    finally:
+        holder.rollback()
+        holder.close()
+        for thread in (t, h):
+            if thread is not None:
+                thread.join(timeout=10)
+    assert answered_while_upload_waited, "/health stalled behind an upload waiting on its lock"
+    assert health["resp"].status_code == 200
+    assert _response(result).status_code == 202
