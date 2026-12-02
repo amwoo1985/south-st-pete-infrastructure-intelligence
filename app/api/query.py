@@ -61,6 +61,7 @@ import uuid
 from uuid import UUID
 
 import openai
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Jsonb
 
@@ -71,6 +72,7 @@ from app.api.schemas import Citation, QueryRequest, QueryResponse
 from app.embeddings.client import EmbeddingInputTooLargeError, EmbeddingValidationError
 from app.rag.generation import GenerationValidationError, UngroundedAnswerError
 from app.rag.pipeline import answer_query
+from app.log_safety import exc_summary
 
 # See module docstring's UngroundedAnswerError section for why this is
 # its own string, not app.rag.generation.NOT_IN_CORPUS_ANSWER.
@@ -137,11 +139,14 @@ def query(
         # Logged at ERROR (unchanged) so this is still visible server-side
         # even though the client sees a calm, non-error answer shape.
         logger.error(
-            "query %r: ungrounded-answer contract violation after exhausted "
+            "query org_id=%s (%d-char question): ungrounded-answer contract violation after exhausted "
             "corrective retries — returning not_in_corpus=True with the "
             "distinct 'inconclusive' wording, not a 502 (DECISIONS #144): %s",
-            req.question,
-            exc,
+            org_id,
+            len(req.question),
+            # Type only: the message quotes the model's raw output, which
+            # quotes the org's documents (DECISIONS #193).
+            type(exc).__name__,
         )
         # Still a search by a named person — audited the same as any
         # other completed /query, just with nothing cited.
@@ -155,7 +160,12 @@ def query(
         # Chat completion response wasn't valid JSON / didn't match the
         # required shape — same upstream-contract-violation family as
         # above, just a different failure point in generation.
-        logger.error("query %r: generation output validation failed: %s", req.question, exc)
+        logger.error(
+            "query org_id=%s (%d-char question): generation output validation failed: %s",
+            org_id,
+            len(req.question),
+            type(exc).__name__,  # type only: the message quotes model output (#193)
+        )
         _audit_failed_search(conn, org_id, 502, retrieved)
         raise HTTPException(
             status_code=502,
@@ -165,7 +175,7 @@ def query(
         # Embeddings API returned a malformed response shape — same
         # "upstream sent something we can't trust" family, different
         # upstream call.
-        logger.error("query %r: embedding response validation failed: %s", req.question, exc)
+        logger.error("query org_id=%s (%d-char question): embedding response validation failed: %s", org_id, len(req.question), exc)
         _audit_failed_search(conn, org_id, 502, retrieved)
         raise HTTPException(
             status_code=502,
@@ -174,7 +184,7 @@ def query(
     except EmbeddingInputTooLargeError as exc:
         # This one IS the client's fault (their question text was too
         # long to embed) — 400, not 502/500.
-        logger.warning("query %r: question too long to embed: %s", req.question, exc)
+        logger.warning("query org_id=%s (%d-char question): question too long to embed: %s", org_id, len(req.question), exc)
         _audit_failed_search(conn, org_id, 400, retrieved)
         raise HTTPException(
             status_code=400,
@@ -183,7 +193,7 @@ def query(
     except openai.RateLimitError as exc:
         # answer_query()'s own retry/backoff already ran and exhausted
         # its attempts before this reached us.
-        logger.warning("query %r: rate limited after retries exhausted: %s", req.question, exc)
+        logger.warning("query org_id=%s (%d-char question): rate limited after retries exhausted: %s", org_id, len(req.question), exc)
         _audit_failed_search(conn, org_id, 429, retrieved)
         raise HTTPException(
             status_code=429,
@@ -191,8 +201,9 @@ def query(
         ) from exc
     except (openai.APITimeoutError, openai.APIConnectionError) as exc:
         logger.error(
-            "query %r: upstream timeout/connection failure after retries exhausted: %s",
-            req.question,
+            "query org_id=%s (%d-char question): upstream timeout/connection failure after retries exhausted: %s",
+            org_id,
+            len(req.question),
             exc,
         )
         _audit_failed_search(conn, org_id, 504, retrieved)
@@ -205,14 +216,23 @@ def query(
         # request on THIS app's side, etc) — a config/programming problem
         # on this app's side, not the end user's; generic message,
         # full detail logged server-side only.
-        logger.error("query %r: unexpected OpenAI error: %s", req.question, exc)
+        logger.error("query org_id=%s (%d-char question): unexpected OpenAI error: %s", org_id, len(req.question), exc)
+        _audit_failed_search(conn, org_id, 500, retrieved)
+        raise HTTPException(
+            status_code=500,
+            detail="An internal error occurred. Please try again later.",
+        ) from exc
+    except psycopg.Error as exc:
+        # Before the catch-all: logger.exception's traceback would print the
+        # error's DETAIL line (DECISIONS #193).
+        logger.error("query org_id=%s (%d-char question): database error: %s", org_id, len(req.question), exc_summary(exc))
         _audit_failed_search(conn, org_id, 500, retrieved)
         raise HTTPException(
             status_code=500,
             detail="An internal error occurred. Please try again later.",
         ) from exc
     except Exception:
-        logger.exception("query %r: unexpected error", req.question)
+        logger.exception("query org_id=%s (%d-char question): unexpected error", org_id, len(req.question))
         _audit_failed_search(conn, org_id, 500, retrieved)
         raise HTTPException(
             status_code=500,
@@ -274,7 +294,7 @@ def _audit_failed_search(conn, org_id: UUID, status_code: int, chunk_ids=()) -> 
         _audit_search(conn, org_id, chunk_ids, not_in_corpus=False, outcome=str(status_code))
         conn.commit()
     except Exception as exc:
-        logger.error("query org_id=%s: failed to audit a refused search (%d): %s", org_id, status_code, exc)
+        logger.error("query org_id=%s: failed to audit a refused search (%d): %s", org_id, status_code, exc_summary(exc))
         try:
             conn.rollback()
         except Exception:
@@ -288,7 +308,7 @@ def _raise_audit_failure(conn, org_id: UUID, exc: Exception, chunk_ids):
     Retrieval already read `chunk_ids` and sent them to the model provider,
     so the withheld search still gets a best-effort `outcome="500"` row
     (DECISIONS #187); if that write fails too, it is only logged."""
-    logger.error("query org_id=%s: audit/citation write failed, withholding answer: %s", org_id, exc)
+    logger.error("query org_id=%s: audit/citation write failed, withholding answer: %s", org_id, exc_summary(exc))
     _audit_failed_search(conn, org_id, 500, chunk_ids)
     raise HTTPException(
         status_code=500,

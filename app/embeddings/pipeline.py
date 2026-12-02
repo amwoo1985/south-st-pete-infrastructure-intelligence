@@ -70,6 +70,7 @@ import psycopg
 from app.chunking.base import Chunk
 from app.db.schema import CHUNK_COLUMNS
 from app.embeddings.client import EMBEDDING_MODEL, get_embedding
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("embeddings.pipeline")
 
@@ -300,13 +301,13 @@ def embed_and_insert_chunk(
             logger.error(
                 "rollback failed after insert failure for chunk_id=%s: %s",
                 chunk.chunk_id,
-                rollback_exc,
+                exc_summary(rollback_exc),
             )
         logger.error(
             "DB insert failed for chunk_id=%s after a successful (already-"
             "billed) embed call: %s",
             chunk.chunk_id,
-            exc,
+            exc_summary(exc),
         )
         raise
 

@@ -433,3 +433,28 @@ def test_answer_withheld_after_retrieval_still_audits_what_was_read(client, tena
     [audit] = _search_audits(tenant)
     assert audit["chunk_ids"] == ["ret-a", "ret-b"]
     assert audit["outcome"] == "500"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UngroundedAnswerError("raw citations returned: ['MODEL-SAID-SECRET']"),
+        GenerationValidationError("expected a non-empty 'answer' string, got 'MODEL-SAID-SECRET'"),
+        EmbeddingValidationError("bad shape"),
+        EmbeddingInputTooLargeError("input text is 99999 chars"),
+        openai.APITimeoutError(request=_REQUEST),
+        RuntimeError("boom"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_failed_search_logs_never_carry_the_question_or_model_output(client, tenant, monkeypatch, caplog, exc):
+    # F2 (DECISIONS #193): every org logs to one shared log group. A failed
+    # search logs the org and the question's length, never its text, and
+    # never the model's output (which quotes the org's documents).
+    monkeypatch.setattr("app.api.query.answer_query", _retrieves_then_raises(exc, "ret-a"))
+    with caplog.at_level("INFO"):
+        client.post(f"/orgs/{tenant.org_id}/query", json={"question": "QUESTION-SECRET about our budget?"})
+    assert caplog.records, "the failure must still be logged"
+    assert "QUESTION-SECRET" not in caplog.text
+    assert "MODEL-SAID-SECRET" not in caplog.text
+    assert tenant.org_id in caplog.text

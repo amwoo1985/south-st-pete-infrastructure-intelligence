@@ -31,6 +31,7 @@ from fastapi.security import HTTPBearer
 
 from app.auth.principal import Principal, _unavailable, load_active_principal, verified_claims
 from app.db.connection import get_connection
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("auth")
 
@@ -59,13 +60,13 @@ def get_auth_context(request: Request, _scheme: object = Depends(_bearer_scheme)
     try:
         conn = get_connection()
     except psycopg.Error as exc:
-        logger.error("could not open database connection: %s", exc)
+        logger.error("could not open database connection: %s", exc_summary(exc))
         raise _unavailable()
     try:
         try:
             principal = load_active_principal(conn, claims["sub"])
         except psycopg.Error as exc:
-            logger.error("account lookup failed (database unavailable): %s", exc)
+            logger.error("account lookup failed (database unavailable): %s", exc_summary(exc))
             raise _unavailable()
         if principal is None:
             logger.info("valid token but no active account for sub=%s", claims["sub"])
@@ -73,7 +74,7 @@ def get_auth_context(request: Request, _scheme: object = Depends(_bearer_scheme)
         try:
             set_acting_user(conn, principal)
         except psycopg.Error as exc:
-            logger.error("could not set acting user (database unavailable): %s", exc)
+            logger.error("could not set acting user (database unavailable): %s", exc_summary(exc))
             raise _unavailable()
         yield AuthContext(principal=principal, conn=conn)
     finally:

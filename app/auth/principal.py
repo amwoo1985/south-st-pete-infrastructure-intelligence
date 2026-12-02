@@ -36,6 +36,7 @@ from fastapi import HTTPException, Request, status
 
 from app.auth.tokens import AuthNotConfiguredError, AuthUnavailableError, TokenError, verify_access_token
 from app.db.connection import get_connection
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("auth")
 
@@ -125,7 +126,7 @@ def get_principal(request: Request) -> Principal:
         finally:
             conn.close()
     except psycopg.Error as exc:
-        logger.error("account lookup failed (database unavailable): %s", exc)
+        logger.error("account lookup failed (database unavailable): %s", exc_summary(exc))
         raise _unavailable()
     if principal is None:
         logger.info("valid token but no active account for sub=%s", claims["sub"])

@@ -27,6 +27,7 @@ from app.api.org_scope import require_org_admin
 from app.auth.context import AuthContext
 from app.api.schemas import SourceRecordResponse
 from app.db.schema import CHUNK_COLUMNS
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("api.sources")
 
@@ -51,7 +52,7 @@ def get_source(
             cur.execute(_SELECT_SQL, (doc_id, org_id))
             row = cur.fetchone()
     except Exception as exc:
-        logger.error("sources lookup doc_id=%r org_id=%s: database error: %s", doc_id, org_id, exc)
+        logger.error("sources lookup doc_id=%r org_id=%s: database error: %s", doc_id, org_id, exc_summary(exc))
         raise HTTPException(
             status_code=500,
             detail="An internal error occurred. Please try again later.",
@@ -77,7 +78,7 @@ def get_source(
             )
         conn.commit()
     except Exception as exc:
-        logger.error("sources doc_id=%r org_id=%s: audit write failed, withholding record: %s", doc_id, org_id, exc)
+        logger.error("sources doc_id=%r org_id=%s: audit write failed, withholding record: %s", doc_id, org_id, exc_summary(exc))
         try:
             conn.rollback()
         except Exception:

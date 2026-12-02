@@ -60,6 +60,10 @@ If the secret is ever deleted and recreated its ARN changes: update `CLOUDFLARE_
 
 The task pulls cloudflared from this account's private ECR by digest, so a Docker Hub rate limit can't stop a task from starting. `export AWS_PROFILE=south-st-pete`, Docker running (with buildx), then `bash infra/mirror_cloudflared.sh`. Needs ECR push rights for the deploy user (it already pushes the app image; the pull-through-copy itself has not been run yet). It copies the image named in `infra/CLOUDFLARED_PIN`, checks that ECR reports the same digest, and refuses to overwrite a tag that has a different digest. If ECR reports a different digest it stops: do not register task definitions until that is understood. It also warns if the repository has a lifecycle policy: make sure the policy cannot expire the `cloudflared-<version>` tag, or the api would stop starting some day. `register_app_taskdefs.sh` refuses to run if the digest is not in ECR.
 
+## Step 0d: log retention (admin login; once)
+
+Every org's requests log to one group, `/ecs/south-st-pete-app`, and nothing in `infra/` sets how long it keeps them, so by default it keeps them forever (DECISIONS #193). Set 30 days: `aws logs put-retention-policy --log-group-name /ecs/south-st-pete-app --retention-in-days 30`, then confirm with `aws logs describe-log-groups --log-group-name-prefix /ecs/south-st-pete-app --query 'logGroups[].retentionInDays'` (must print `[30]`). Not yet run: the account is suspended (#180). Whether the deploy user may run it is unverified, so use the admin login.
+
 ## Steps 1 to 6: ship the release (deploy user)
 
 1. `bash infra/build_push_app_image.sh` builds and pushes the image and prints the tag (the git short SHA).

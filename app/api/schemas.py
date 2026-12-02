@@ -102,7 +102,8 @@ class DocumentUploadResponse(BaseModel):
         default=None,
         description=(
             "Set only when this response is retrying a file_hash whose prior attempt "
-            "ended in status='failed' — the stored reason for that prior failure, "
+            "ended in status='failed' — the stored reason for that prior failure (one of "
+            "a few fixed sentences, never exception text, DECISIONS #193), "
             "surfaced so a client doesn't have to re-fail identically before learning "
             "why (api-review pre-commit finding, DECISIONS #114)."
         ),

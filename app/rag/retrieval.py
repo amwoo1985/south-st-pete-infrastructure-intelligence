@@ -322,13 +322,12 @@ def retrieve(
         if selected and running_tokens + estimated_tokens > max_context_tokens:
             logger.info(
                 "token budget reached at %d/%d surviving chunk(s) (~%d/%d "
-                "tokens) for query %r — remaining above-threshold chunks "
-                "not included this call",
+                "tokens) — remaining above-threshold chunks not included "
+                "this call",
                 len(selected),
                 len(kept_rows),
                 running_tokens,
                 max_context_tokens,
-                query,
             )
             break
         running_tokens += estimated_tokens

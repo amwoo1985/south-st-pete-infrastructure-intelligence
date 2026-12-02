@@ -120,8 +120,9 @@ from app.api.org_scope import require_org_admin
 from app.api.schemas import DocumentUploadResponse
 from app.auth.context import AuthContext, set_acting_user
 from app.auth.principal import Principal
-from app.chunking.uploaded_document import chunk_uploaded_document
+from app.chunking.uploaded_document import EmptyDocumentError, chunk_uploaded_document
 from app.db.connection import get_connection
+from app.log_safety import exc_summary
 from app.embeddings.pipeline import embed_and_insert_chunks
 
 logger = logging.getLogger("api.documents")
@@ -384,13 +385,13 @@ def upload_document(
                 "upload org_id=%s file_hash=%s: rollback failed after pre-check/upsert error: %s",
                 org_id,
                 file_hash,
-                rollback_exc,
+                exc_summary(rollback_exc),
             )
         logger.error(
             "upload org_id=%s file_hash=%s: database error during pre-check/upsert: %s",
             org_id,
             file_hash,
-            exc,
+            exc_summary(exc),
         )
         raise HTTPException(
             status_code=500,
@@ -418,6 +419,34 @@ def upload_document(
         completed_at=None,
         previous_failure_reason=previous_failure_reason,
     )
+
+
+# What a client sees as failure_reason (DECISIONS #193). Never exception
+# text: a database error's DETAIL line carries key values, and an exception
+# from deeper down may quote rows or internals. The full exception goes to
+# the server log only. Plain, translatable sentences.
+FAILURE_UNREADABLE = "The file could not be read. Check that it is a valid PDF, Word or text file."
+FAILURE_NO_TEXT = "The file has no readable text."
+FAILURE_PARTIAL = (
+    "Some parts of the file could not be processed. Upload the same file again to retry them. "
+    "If it keeps happening, contact the person who runs this service."
+)
+FAILURE_INTERNAL = (
+    "Something went wrong while processing the file. Upload the same file again to retry. "
+    "If it keeps happening, contact the person who runs this service."
+)
+
+
+class _PartialEmbedFailure(RuntimeError):
+    """Some chunks failed to embed or insert; a retry redoes only those."""
+
+
+def _public_failure_reason(stage: str, exc: BaseException) -> str:
+    if stage == "reading":
+        return FAILURE_NO_TEXT if isinstance(exc, EmptyDocumentError) else FAILURE_UNREADABLE
+    if isinstance(exc, _PartialEmbedFailure):
+        return FAILURE_PARTIAL
+    return FAILURE_INTERNAL
 
 
 def _process_upload_background(
@@ -456,11 +485,14 @@ def _process_upload_background(
     by Starlette's background-task runner, not surfaced anywhere useful)."""
     conn = get_connection()
     client = get_openai_client()
+    stage = "starting"
     try:
         set_acting_user(conn, principal)
+        stage = "reading"
         chunks = chunk_uploaded_document(
             raw_bytes, filename=filename, file_hash=file_hash, kind=kind, org_id=str(org_id)
         )
+        stage = "embedding"
         result = embed_and_insert_chunks(
             conn, client, chunks, org_id=str(org_id), document_id=str(document_id)
         )
@@ -474,11 +506,12 @@ def _process_upload_background(
             # back (embed_and_insert_chunk already committed each one
             # individually) — a retry will skip them (idempotent,
             # deterministic chunk_ids) and only re-attempt the failures.
-            raise RuntimeError(
+            raise _PartialEmbedFailure(
                 f"{result.failed}/{result.total} chunk(s) failed to embed/insert "
                 f"(failed_chunk_ids={result.failed_chunk_ids})"
             )
 
+        stage = "completing"
         with conn.cursor() as cur:
             cur.execute(_MARK_COMPLETED_SQL, (len(chunks), datetime.now(timezone.utc), document_id))
             # Under RLS a vanished/foreign row (e.g. the uploader's
@@ -498,11 +531,12 @@ def _process_upload_background(
                 "upload org_id=%s file_hash=%s: rollback failed after processing failure: %s",
                 org_id,
                 file_hash,
-                rollback_exc,
+                exc_summary(rollback_exc),
             )
-        failure_reason = f"{type(exc).__name__}: {exc}"
+        failure_reason = _public_failure_reason(stage, exc)
         logger.error(
-            "upload org_id=%s file_hash=%s: processing failed: %s", org_id, file_hash, failure_reason
+            "upload org_id=%s file_hash=%s: processing failed while %s: %s",
+            org_id, file_hash, stage, exc_summary(exc),
         )
         try:
             with conn.cursor() as cur:
@@ -517,7 +551,7 @@ def _process_upload_background(
                 "it): %s",
                 org_id,
                 file_hash,
-                mark_failed_exc,
+                exc_summary(mark_failed_exc),
             )
     finally:
         conn.close()

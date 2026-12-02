@@ -19,9 +19,14 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import psycopg
 import pytest
+
+from app.api.documents import FAILURE_INTERNAL, FAILURE_NO_TEXT, FAILURE_PARTIAL, FAILURE_UNREADABLE
+from app.chunking.uploaded_document import EmptyDocumentError
 
 
 def _url(tenant) -> str:
@@ -259,7 +264,7 @@ def test_docx_extension_recognized_by_extension_not_just_content_type(client, te
 # --- Background-task identity under RLS (Phase C layer C3, review HIGH-2) ---
 
 
-def _real_background_upload(client, tenant, mock_openai_client, monkeypatch, content: bytes):
+def _real_background_upload(client, tenant, mock_openai_client, monkeypatch, content: bytes, filename="bg.txt"):
     """Runs the REAL _process_upload_background (TestClient runs background
     tasks before returning) on an UNIDENTIFIED app_runtime connection — the
     exact situation the deployed API is in — so only the task's own
@@ -273,7 +278,7 @@ def _real_background_upload(client, tenant, mock_openai_client, monkeypatch, con
     mock_openai_client.embeddings.create.return_value = SimpleNamespace(
         data=[SimpleNamespace(embedding=[0.1] * EMBEDDING_DIMENSIONS)]
     )
-    resp = client.post(_url(tenant), files={"file": ("bg.txt", content, "text/plain")})
+    resp = client.post(_url(tenant), files={"file": (filename, content, "text/plain")})
     assert resp.status_code == 202
     file_hash = hashlib.sha256(content).hexdigest()
     with tenant.conn.cursor() as cur:
@@ -326,8 +331,50 @@ def test_background_upload_failure_is_recorded_under_rls(client, tenant, mock_op
         client, tenant, mock_openai_client, monkeypatch, content
     )
     assert status == "failed"
-    assert failure_reason
+    assert failure_reason == FAILURE_INTERNAL
+    assert "embedding service down" not in failure_reason
     assert total == 0
+
+
+def _raise(exc):
+    def f(*args, **kwargs):
+        raise exc
+    return f
+
+
+@pytest.mark.parametrize(
+    "target, replacement, expected",
+    [
+        ("chunk_uploaded_document", _raise(EmptyDocumentError("secret-a")), FAILURE_NO_TEXT),
+        ("chunk_uploaded_document", _raise(ValueError("bad xref secret-b")), FAILURE_UNREADABLE),
+        (
+            "embed_and_insert_chunks",
+            _raise(psycopg.errors.UniqueViolation(
+                'duplicate key value violates unique constraint "x_pkey"\nDETAIL:  Key (k)=(secret-c) already exists.'
+            )),
+            FAILURE_INTERNAL,
+        ),
+        (
+            "embed_and_insert_chunks",
+            lambda *a, **k: SimpleNamespace(failed=1, total=2, failed_chunk_ids=("secret-d",)),
+            FAILURE_PARTIAL,
+        ),
+    ],
+    ids=["no-text", "unreadable", "db-error-detail", "partial"],
+)
+def test_failure_reason_is_a_fixed_sentence_never_exception_text(
+    client, tenant, mock_openai_client, monkeypatch, target, replacement, expected
+):
+    # F1 (DECISIONS #193): failure_reason goes back to the client, so it
+    # must never carry exception text, e.g. a DETAIL line's key values.
+    monkeypatch.setattr(f"app.api.documents.{target}", replacement)
+    content = f"Failure-reason test {target} {expected}".encode()
+    status, _, failure_reason, _, _ = _real_background_upload(
+        client, tenant, mock_openai_client, monkeypatch, content
+    )
+    assert status == "failed"
+    assert failure_reason == expected
+    assert "secret" not in failure_reason
 
 
 # --- Per-org upload lock (Phase C layer C5) ----------------------------------
@@ -474,3 +521,32 @@ def test_an_upload_waiting_on_its_lock_does_not_stall_other_requests(client, ten
     assert answered_while_upload_waited, "/health stalled behind an upload waiting on its lock"
     assert health["resp"].status_code == 200
     assert _response(result).status_code == 202
+
+
+def test_empty_file_failure_keeps_the_file_name_out_of_the_log(client, tenant, mock_openai_client, monkeypatch, caplog):
+    # MED-1 (DECISIONS #193): the real chunker's EmptyDocumentError is logged
+    # in full, so its message must name the file_hash, not the file name.
+    with caplog.at_level("INFO"):
+        status, _, failure_reason, _, _ = _real_background_upload(
+            client, tenant, mock_openai_client, monkeypatch, b"   \n\t  \n", filename="NAME-SECRET.txt"
+        )
+    assert (status, failure_reason) == ("failed", FAILURE_NO_TEXT)
+    assert "NAME-SECRET" not in caplog.text
+    assert tenant.org_id in caplog.text
+
+
+def test_database_error_detail_stays_out_of_the_upload_log(client, tenant, mock_openai_client, monkeypatch, caplog):
+    # LOW-3: a real database error's DETAIL line never reaches the log.
+    def boom(conn, *args, **kwargs):
+        with conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE upload_log_t (k text PRIMARY KEY)")
+            cur.execute("INSERT INTO upload_log_t VALUES ('ROW-SECRET'), ('ROW-SECRET')")
+
+    monkeypatch.setattr("app.api.documents.embed_and_insert_chunks", boom)
+    with caplog.at_level("INFO"):
+        status, _, failure_reason, _, _ = _real_background_upload(
+            client, tenant, mock_openai_client, monkeypatch, b"Detail-in-log test text."
+        )
+    assert (status, failure_reason) == ("failed", FAILURE_INTERNAL)
+    assert "UniqueViolation" in caplog.text
+    assert "ROW-SECRET" not in caplog.text

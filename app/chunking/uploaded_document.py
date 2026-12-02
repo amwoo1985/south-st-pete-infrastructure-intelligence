@@ -65,7 +65,7 @@ A completely empty/whitespace-only parsed document raises
 EmptyDocumentError rather than silently producing zero chunks
 (.claude/rules/data.md's fail-loud rule, applied here to uploaded
 content exactly as it applies to crawled content) — the upload endpoint
-surfaces this as the upload's failure_reason.
+maps it to a fixed "no readable text" failure_reason (DECISIONS #193).
 
 Known, deliberately-deferred edge case: a DOCX heading immediately
 followed by another heading (or by end-of-document) with zero body
@@ -330,8 +330,8 @@ def chunk_uploaded_document(
     Raises EmptyDocumentError if the document parses to zero non-empty
     paragraphs. Raises whatever pypdf/python-docx raise for a genuinely
     corrupt file (not caught here — the caller, the background upload
-    task, is what turns any exception into the upload's stored
-    failure_reason)."""
+    task, maps any exception to one of a few fixed failure_reason
+    sentences, DECISIONS #193)."""
     if kind == "pdf":
         sections = [(None, _paragraphs_from_pdf(raw_bytes))]
     elif kind == "txt":
@@ -344,7 +344,8 @@ def chunk_uploaded_document(
     non_empty_sections = [(heading, paras) for heading, paras in sections if paras]
     if not non_empty_sections:
         raise EmptyDocumentError(
-            f"{filename!r} parsed to zero non-empty paragraphs — nothing to chunk"
+            f"upload {file_hash} parsed to zero non-empty paragraphs — nothing to chunk"
+            # file_hash, not the file name: this text reaches the shared log (#193).
         )
 
     attribution = Attribution.now(f"upload://{org_id}/{file_hash}")
@@ -408,12 +409,14 @@ def chunk_uploaded_document(
             is_degraded_split = len(pieces) > 1
             if is_degraded_split:
                 logger.warning(
-                    "chunk_uploaded_document: a %d-char group in %r exceeded "
+                    "chunk_uploaded_document: a %d-char group in org_id=%s "
+                    "file_hash=%s exceeded "
                     "the %d-char safety ceiling after normal grouping — "
                     "applying the sentence/hard-split fallback into %d "
                     "piece(s) rather than failing the whole upload",
                     len(text),
-                    filename,
+                    org_id,
+                    file_hash,
                     MAX_SAFE_CHUNK_TEXT_CHARS,
                     len(pieces),
                 )
