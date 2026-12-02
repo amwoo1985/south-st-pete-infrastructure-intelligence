@@ -50,7 +50,7 @@ class QueryRequest(BaseModel):
 class Citation(BaseModel):
     """Full attribution for one cited chunk — never a bare chunk_id, per
     the orchestrator's directive: a client gets something immediately
-    useful without a second round-trip to GET /sources/{doc_id}."""
+    useful without a second round-trip to GET /orgs/{org_id}/sources/{doc_id}."""
 
     chunk_id: str
     doc_type: str
@@ -88,7 +88,7 @@ class SourceRecordResponse(BaseModel):
 
 
 class DocumentUploadResponse(BaseModel):
-    """Shape returned by POST /documents/upload in every branch (already-
+    """Shape returned by POST /orgs/{org_id}/documents/upload in every branch (already-
     completed short-circuit at HTTP 200, new-or-retry processing kickoff
     at HTTP 202 — see app/api/documents.py)."""
 
@@ -102,7 +102,8 @@ class DocumentUploadResponse(BaseModel):
         default=None,
         description=(
             "Set only when this response is retrying a file_hash whose prior attempt "
-            "ended in status='failed' — the stored reason for that prior failure, "
+            "ended in status='failed' — the stored reason for that prior failure (one of "
+            "a few fixed sentences, never exception text, DECISIONS #193), "
             "surfaced so a client doesn't have to re-fail identically before learning "
             "why (api-review pre-commit finding, DECISIONS #114)."
         ),

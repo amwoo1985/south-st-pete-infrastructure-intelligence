@@ -560,3 +560,37 @@ def test_authentication_error_raises_immediately_without_retry(monkeypatch):
         generate_answer(client, "query", [chunk], max_attempts=3)
 
     client.chat.completions.create.assert_called_once()
+
+
+def test_zero_chunk_short_circuit_does_not_log_the_question(caplog):
+    # F2 (DECISIONS #193): generation doesn't know the org, so it never logs
+    # the question text at all.
+    from unittest.mock import MagicMock
+
+    from app.rag.generation import generate_answer
+
+    with caplog.at_level("INFO"):
+        generate_answer(MagicMock(), "QUESTION-SECRET?", [])
+    assert caplog.records
+    assert "QUESTION-SECRET" not in caplog.text
+
+
+def test_model_written_citation_labels_never_reach_the_log(caplog):
+    # MED-2 (DECISIONS #193): a non-chunk-id citation is model output and can
+    # quote the org's documents. Logs keep real chunk_ids only.
+    bad = {"chunk_id": "c1", "quote": "DOC-TEXT-SECRET"}
+    payload = {"answer": "X is the answer.", "citations": [bad, "c1"], "not_in_corpus": False}
+    client = _fake_client(return_value=_fake_response(payload))
+    with caplog.at_level("INFO"):
+        generate_answer(client, "q?", [_chunk("c1")])
+    assert "<not a retrieved chunk_id>" in caplog.text
+    assert "DOC-TEXT-SECRET" not in caplog.text
+
+
+def test_ungrounded_retry_logs_never_carry_model_written_labels(caplog):
+    payload = {"answer": "X.", "citations": [{"quote": "DOC-TEXT-SECRET"}], "not_in_corpus": False}
+    client = _fake_client(return_value=_fake_response(payload))
+    with caplog.at_level("INFO"), pytest.raises(UngroundedAnswerError):
+        generate_answer(client, "q?", [_chunk("c1")])
+    assert "<not a retrieved chunk_id>" in caplog.text
+    assert "DOC-TEXT-SECRET" not in caplog.text

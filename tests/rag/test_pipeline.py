@@ -27,11 +27,13 @@ _INSERT_SQL = (
 )
 
 
-def _insert_chunk(conn, *, chunk_id: str, embedding: list[float], chunk_text: str) -> None:
+def _insert_chunk(tenant, *, chunk_id: str, embedding: list[float], chunk_text: str) -> None:
     now = datetime.now(timezone.utc)
     values = (
         chunk_id,
         "test_doc_type",
+        tenant.org_id,
+        tenant.document_id,
         chunk_text,
         compute_content_hash(chunk_text),
         "Test Section",
@@ -44,7 +46,7 @@ def _insert_chunk(conn, *, chunk_id: str, embedding: list[float], chunk_text: st
         "text-embedding-3-small",
         now,
     )
-    with conn.cursor() as cur:
+    with tenant.conn.cursor() as cur:
         cur.execute(_INSERT_SQL, values)
 
 
@@ -55,9 +57,9 @@ def _chat_response(payload: dict):
     )
 
 
-def test_answer_query_end_to_end_with_matching_chunk(db_conn, monkeypatch):
+def test_answer_query_end_to_end_with_matching_chunk(tenant, monkeypatch):
     _insert_chunk(
-        db_conn,
+        tenant,
         chunk_id="rag-pipeline-test-chunk",
         embedding=[0.95] + [0.0] * (_DIMENSIONS - 2) + [
             (1 - 0.95**2) ** 0.5
@@ -76,7 +78,7 @@ def test_answer_query_end_to_end_with_matching_chunk(db_conn, monkeypatch):
     client.chat.completions.create = MagicMock(return_value=_chat_response(payload))
 
     result = answer_query(
-        db_conn, client, "pipeline test query", retrieve_kwargs={"candidate_pool_size": 10}
+        tenant.conn, client, "pipeline test query", retrieve_kwargs={"org_id": tenant.org_id, "candidate_pool_size": 10}
     )
 
     assert "rag-pipeline-test-chunk" in {c.chunk_id for c in result.retrieval.chunks}
@@ -86,7 +88,7 @@ def test_answer_query_end_to_end_with_matching_chunk(db_conn, monkeypatch):
 
 
 def test_answer_query_short_circuits_generation_when_nothing_above_threshold(
-    db_conn, monkeypatch
+    tenant, monkeypatch
 ):
     monkeypatch.setattr(
         "app.rag.retrieval.get_embedding", lambda client, text: QUERY_VECTOR
@@ -98,10 +100,10 @@ def test_answer_query_short_circuits_generation_when_nothing_above_threshold(
     # deterministic "nothing above threshold" regardless of live corpus
     # content (same trick as tests/rag/test_retrieval.py).
     result = answer_query(
-        db_conn,
+        tenant.conn,
         client,
         "pipeline not-in-corpus query",
-        retrieve_kwargs={"threshold": 1.1, "candidate_pool_size": 5},
+        retrieve_kwargs={"org_id": tenant.org_id, "threshold": 1.1, "candidate_pool_size": 5},
     )
 
     assert result.retrieval.is_empty

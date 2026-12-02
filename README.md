@@ -2,7 +2,7 @@
 
 A grant-application tool for the Florida coalition, administered by the Florida Food Policy Council (FLFPC). Each organization keeps its own authorized documents in it. The app helps find funding opportunities, draft each application field from those documents with citations, route drafts through separate writer / reviewer / approver steps, and track what's been submitted and what's owed to funders after an award.
 
-**Status: early.** This repo was repurposed from a civic-records research tool (DECISIONS #158). The foundation (upload a document and ask grounded, cited questions about it) and Phase B (sign-in checks, organizations, roles, invitations, vendor support access, an audit log) are built and tested. They are not deployed yet, and nobody can sign in from a browser until HTTPS exists (DECISIONS #162), so nothing is usable on the live instance. Everything else on the list below is still to be built.
+**Status: early.** This repo was repurposed from a civic-records research tool (DECISIONS #158). The foundation (upload a document and ask grounded, cited questions about it) Phase B (sign-in checks, organizations, roles, invitations, vendor support access, an audit log) and Phase C (each organization's documents walled off from the others, #181-#189) are built and tested. They are not deployed yet, and nobody can sign in from a browser until HTTPS exists (DECISIONS #162), so nothing is usable on the live instance. Everything else on the list below is still to be built.
 
 ## What works today
 
@@ -15,7 +15,7 @@ A grant-application tool for the Florida coalition, administered by the Florida 
 | Phase | What | Why it matters |
 |---|---|---|
 | B | **Built, not deployed** (the test suite passed at the last Phase B commit). Cognito token checks (MFA required on the pool), organizations, roles, invitations that must be accepted, consented vendor support access, audit log, a bootstrap tool. Browser sign-in (B5) is waiting on HTTPS. Per-application assignments moved to D. | Who you are and what you're assigned to |
-| C | Each organization's documents walled off from the others, including in search and AI answers | Nothing sensitive goes in until this exists |
+| C | **Built, not deployed** (the full suite passes, including the cross-org leak suite, #186). Each organization's documents walled off from the others, in uploads, search, AI answers and source lookups, enforced in both the API and the database (row-level security). | Nothing sensitive goes in until this is deployed |
 | D | Opportunity tracker, master-spreadsheet import/export, applications (LOI linked to full), word/character limits | The core grant workflow |
 | E | Field-by-field drafting with citations, review chain, comments, version history, audit log | Writer never approves their own work; every change is recorded |
 | F | Readiness checks, Word/package export, deadline reminders | A person submits; the app prepares |
@@ -24,7 +24,7 @@ A grant-application tool for the Florida coalition, administered by the Florida 
 
 **Why won't it just write from what it "knows"?** Because a grant application with an invented metric or a partner commitment nobody agreed to is worse than a blank field. It can get an organization disqualified or damage a funder relationship. The system only states facts it can point back to in an authorized document, and it flags gaps instead of filling them.
 
-**Who can reach this?** The deployed instance has a public address. Every API route except `/health` needs a signed-in user (DECISIONS #169), but browser sign-in isn't built yet, so the deployed instance can't upload or query for now. **Don't upload real partner documents (EINs, financials, banking details, anything non-public) to a deployed instance until Phase C ships.** Phase B decides who may ask, but only Phase C stops one organization's users from searching another's documents.
+**Who can reach this?** The deployed instance (when the AWS account is active, #180) has a public address and runs the Phase A build (#161/#167): its `/query` needs no sign-in, and its upload uses a shared key. In the current code (Phase B onward), every API route except `/health` needs a signed-in user (DECISIONS #169), but browser sign-in isn't built yet (#162). **Don't upload real partner documents (EINs, financials, banking details, anything non-public) to a deployed instance until Phase C is deployed there and it has HTTPS (#162).** Phase B decides who may ask, but only Phase C stops one organization's users from searching another's documents, and Phase C is built but not deployed.
 
 **How do people get access?** Not by self-sign-up. A platform admin (the vendor) is created with the command-line tool (`python -m app.admin`, DECISIONS #174; run it in production with `infra/run_admin.sh`), which also creates an organization and seats its first admin. After that an organization's admin invites their own staff through the API; the person gets a role only when they accept the invitation (DECISIONS #170-#173). Vendor staff are never members of a customer's organization: they get in only through access the customer's admin grants for at most 14 days, and every such grant is audited (DECISIONS #166). Inviting sends an email through Cognito's built-in sender, which allows 50 emails a day for the whole AWS account, so invitations are capped at 30 a day across all customers (DECISIONS #175).
 
@@ -43,11 +43,12 @@ Upload (PDF/DOCX/TXT) → chunk (app/chunking/uploaded_document.py)
       → embed + store in pgvector (app/embeddings/, idempotent per chunk)
 Question → retrieve (similarity threshold, near-duplicate removal, token cap; app/rag/retrieval.py)
       → generate an answer only from those passages, with citations (app/rag/generation.py)
-FastAPI (app/api/): POST /query, GET /health, GET /sources/{doc_id}, POST /documents/upload
+FastAPI (app/api/): GET /health, and per organization (that org's admins only):
+      POST /orgs/{org_id}/query, GET /orgs/{org_id}/sources/{doc_id}, POST /orgs/{org_id}/documents/upload
 Static UI (app/api/static/), served by the same app
 ```
 
-Every chunk carries its source, its own date where known, and when it was ingested (`app/provenance.py`). Every citation resolves to a real row via `GET /sources/{doc_id}`.
+Every chunk carries its source, its own date where known, and when it was ingested (`app/provenance.py`). Every citation resolves to a real row via `GET /orgs/{org_id}/sources/{doc_id}`.
 
 ## Running it locally
 

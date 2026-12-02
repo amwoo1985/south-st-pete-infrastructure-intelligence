@@ -76,8 +76,8 @@ def test_pending_detects_unapplied_migration(mconn):
 
 def test_report_is_read_only_summary(mconn):
     lines = migrate.report(mconn)
-    assert any(line.startswith("chunks:") for line in lines)
-    assert any(line.startswith("document_uploads:") for line in lines)
+    assert any(line.startswith("chunks:") and "does not exist" not in line for line in lines)
+    assert any(line.startswith("documents:") and "does not exist" not in line for line in lines)
 
 
 @pytest.fixture
@@ -123,6 +123,9 @@ def test_every_table_grants_runtime_role_row_access(mconn):
         "support_access_grants": {"SELECT", "INSERT"},
         "org_invitations": {"SELECT"},
         "audit_log": set(),
+        # 0010: INSERT/UPDATE are column-level, never document_id, so the
+        # database always picks it (DECISIONS #190).
+        "documents": {"SELECT", "DELETE"},
     }
     with mconn.cursor() as cur:
         cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
@@ -140,20 +143,66 @@ def test_every_table_grants_runtime_role_row_access(mconn):
             assert granted == expected, f"{table}: app_runtime has {sorted(granted)}, expected {sorted(expected)}"
 
 
-def test_runtime_role_can_use_rows_but_not_change_schema(runtime):
+def test_runtime_role_can_use_rows_but_not_change_schema(mconn, runtime):
+    # documents.org_id is a required FK (migration 0007, Phase C layer C1),
+    # and migration 0008 (layer C2) now also enables RLS on documents/chunks
+    # keyed on app_is_member(org_id, actor, ARRAY['org_admin']). This test's
+    # point is role-level GRANT privileges (INSERT/UPDATE/DELETE exist at
+    # all, vs. DDL being refused) — a DIFFERENT thing from RLS row
+    # visibility, but a real INSERT now has to satisfy both at once. So
+    # `runtime` acts as a real org_admin of a real org (membership inserted
+    # directly via the privileged role's system-job bypass, migration 0005:
+    # "recovery/bootstrap via the privileged CLI" — no invitation needed),
+    # not an unidentified connection. The DDL-denial checks below are
+    # unaffected either way: RLS never gates DDL statements.
+    from tests.conftest import as_system_job
+
+    tag = secrets.token_hex(8)
+    admin = as_system_job(mconn, "test_runtime_role_can_use_rows_but_not_change_schema setup")
+    with admin.cursor() as cur:
+        cur.execute(
+            "INSERT INTO users (cognito_sub, email) VALUES (%s, %s) RETURNING user_id",
+            (f"sub-runtime-{tag}", f"runtime-{tag}@example.org"),
+        )
+        user_id = cur.fetchone()[0]
+        # A second, distinct person to act as the grantor below —
+        # org_memberships' own CHECK (granted_by <> user_id) refuses a
+        # self-grant even on the privileged path, so granting user_id its
+        # org_admin membership needs an actor who isn't user_id itself.
+        cur.execute(
+            "INSERT INTO users (cognito_sub, email) VALUES (%s, %s) RETURNING user_id",
+            (f"sub-granter-{tag}", f"granter-{tag}@example.org"),
+        )
+        granter_id = cur.fetchone()[0]
+        cur.execute("SELECT set_config('app.user_id', %s, false)", (str(user_id),))
+        cur.execute(
+            "INSERT INTO organizations (legal_name) VALUES (%s) RETURNING org_id",
+            (f"Runtime Test Org {tag}",),
+        )
+        org_id = cur.fetchone()[0]
+        cur.execute("SELECT set_config('app.user_id', %s, false)", (str(granter_id),))
+        cur.execute(
+            "INSERT INTO org_memberships (org_id, user_id, role) VALUES (%s, %s, 'org_admin')",
+            (org_id, user_id),
+        )
+    admin.commit()
+
     try:
         with runtime.cursor() as cur:
+            # Identify `runtime` as that org_admin before touching
+            # documents/chunks — C2's RLS WITH CHECK requires it.
+            cur.execute("SELECT set_config('app.user_id', %s, false)", (str(user_id),))
             cur.execute("SELECT count(*) FROM chunks")
             cur.execute(
-                "INSERT INTO document_uploads (file_hash, original_filename, content_type, status, uploaded_at) "
-                "VALUES (%s, 'x.txt', 'text/plain', 'processing', now())",
-                ("test-runtime-role-" + secrets.token_hex(8),),
+                "INSERT INTO documents (org_id, file_hash, original_filename, content_type, status, uploaded_at) "
+                "VALUES (%s, %s, 'x.txt', 'text/plain', 'processing', now())",
+                (org_id, "test-runtime-role-" + secrets.token_hex(8)),
             )
         runtime.rollback()
         for ddl in (
             "CREATE TABLE runtime_should_not_create (id int)",
             "ALTER TABLE chunks ADD COLUMN runtime_should_not_add int",
-            "DROP TABLE document_uploads",
+            "DROP TABLE documents",
             "INSERT INTO schema_migrations (version, checksum) VALUES ('x', 'y')",
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -162,6 +211,16 @@ def test_runtime_role_can_use_rows_but_not_change_schema(runtime):
             runtime.rollback()
     finally:
         runtime.close()
+        with admin.cursor() as cur:
+            cur.execute("DELETE FROM documents WHERE org_id = %s", (org_id,))
+            cur.execute(
+                "DELETE FROM audit_log WHERE org_id = %s OR actor_user_id IN (%s, %s)",
+                (org_id, user_id, granter_id),
+            )
+            cur.execute("DELETE FROM org_memberships WHERE org_id = %s", (org_id,))
+            cur.execute("DELETE FROM organizations WHERE org_id = %s", (org_id,))
+            cur.execute("DELETE FROM users WHERE user_id IN (%s, %s)", (user_id, granter_id))
+        admin.commit()
 
 
 def test_checksum_ignores_crlf_vs_lf(tmp_path):

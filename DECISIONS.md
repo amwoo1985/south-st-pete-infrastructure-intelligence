@@ -2187,3 +2187,178 @@ Still unverified: whether cloudflared ever logs the token (a manual check of the
 
 Open: moving the DB password, OpenAI key and other plain env values into Secrets Manager, as a follow-up release once this deploy is stable (Amber, 2026-10-27).
 Date: 2026-10-27
+
+## #179 — Pricing working assumption: $100/month per coalition plus $50/month per member org (not settled)
+
+Working assumption (Amber, 2026-10-27), not a settled price:
+- A coalition pays **$100/month base plus $50/month per member org**. That's $350 for 5 orgs and $600 for 10. Flat fees, never a percentage of awards. Grant-professional ethics codes are believed to discourage percentage fees; that's Amber's 2026-10-20 business notes, from memory, and needs checking before prices are published.
+- **Open questions before quoting:**
+  1. What the coalition base buys, e.g. the opt-in roll-up dashboard, a coalition admin, a shared public-opportunity feed.
+  2. The price for an org outside any coalition.
+  3. (New framing in this entry) Whether Amber's hands-on help with the monthly reports (a done-with-you "concierge" service) is included, or sold as a higher tier above software-only.
+  4. Whether the coalition pays for all members or each org pays its own.
+  5. Annual invoicing aligned to members' fiscal years.
+- **Built today:** `organizations.billing_account_id` (nullable, no FK; #166) lets one payer cover several orgs. **Not built:** billing accounts, a coalition-as-payer entity, invoicing or payments. Until a few coalitions are paying, invoices are sent by hand outside the app (Amber's 2026-10-20 business notes: validate demand with a paid concierge version before building billing).
+- **Cost basis (AWS Cost Explorer, read 2026-10-27):** September $143.31, inflated by the old worker, which was scaled to zero in #157; October 1–26 $61.85. The steady state is about $60–70/month, of which about $26/month is an "AWS Business Support+" plan (to review; it may be unneeded). OpenAI is billed separately, and Cloudflare is free. Software cost per added org is small, so Amber's time is the main cost.
+Date: 2026-10-27
+
+## #180 — AWS account suspended for an unpaid balance; deploy sequence (#178) blocked until it clears
+
+Noted (Amber, 2026-11-05): the AWS account is suspended for a billing balance that hasn't been paid off. The deploy user's access key (`south-st-pete` CLI profile) is rejected with `InvalidClientTokenId` rather than an `AccessDenied` — surfaced this way, not as an obvious billing message, so a future session should check account billing status before assuming the key was rotated or deleted.
+- **Effect:** every step in `infra/DEPLOY_RUNBOOK.md` from Step 0b onward is blocked — the tunnel token/secret, the rehearsal, the migration, the service update, the firewall close. Live RDS and ECS are unreachable through this key regardless of IAM correctness.
+- **Not affected:** the Cloudflare side (domain, tunnel, DNS) is billed separately and unaffected; `app.getapplied.org/health` still answers 530 as expected pre-deploy. Local work (docker-compose, the local Postgres/pgvector instance, tests) needs no AWS account at all.
+- **Decision:** rather than wait, pivot to Phase C (per-organization document vault and retrieval isolation) now, since it is fully local and is the next phase on the roadmap regardless of deploy timing. Resume the tunnel rehearsal/deploy sequence once the balance is paid and the deploy user's credentials are confirmed live again (`aws sts get-caller-identity --profile south-st-pete`).
+Date: 2026-11-05
+
+## #181 — Phase C design locked: org-admin-only vault, no support-grant reach into content, one org per request; design doc reviewed before any code
+
+Decision (Amber, 2026-11-05, answering the three questions raised when Phase C's layer decomposition was first drafted):
+1. **`support_access_grants`/`app_active_support_grant()` does not reach document content.** It stays exactly what Phase B built it for (account recovery/admin troubleshooting). It is NOT part of the RLS predicate on `chunks`/`documents`, and not part of the vault routes' guard. A vendor support grant opens admin tables, never an org's actual files.
+2. **Every `/query`, `/upload`, `/sources` call is locked to exactly one `org_id`, always.** No pooled or aggregate cross-org answers, now or implicitly from how the scope type is written. A cross-org search feature, if ever wanted, is a future, separate, explicit decision.
+3. **Only `org_admin` may upload to or query the vault.** `point_person`, `contributor`, `budget_owner`, `authorized_approver` — active, legitimate org members — do NOT get vault access in this pass.
+- **Tension on the record, not resolved here:** Phase E's field-by-field cited drafting presumably needs whoever drafts a field (named role: `contributor`) to read the org's own source documents. #3 as stated blocks that. Flagged for Amber to weigh when Phase D/E's role-to-capability mapping is designed; implemented as decided, not softened.
+- **Layer decomposition** (one branch, one PR, seven layers/commits: C1 schema org_id + rename to `documents`, C2 enable RLS, C3 org-scoped routes + background-task identity threading + audit coverage, C4 org-filtered retrieval, C5 org-keyed upload idempotency, C6 cross-org leak test suite, C7 docs) kept local in `design/GRANT_APP_DESIGN.md` §15, per the project's design-docs-stay-local default.
+- **Design-doc adversarial review ran before any implementation code** (general-purpose agent, the 6-item design-doc checklist), per CLAUDE.md's phased-work rule. 3 HIGH, 1 MED, 1 LOW — all applied into §15, none deferred silently:
+  - HIGH: §3.1's "RLS bypass by owner" was UNVERIFIED and C2 proceeded as settled. Checked against `app/db/migrate.py`'s actual `ensure_runtime_role()`: `app_runtime` is created `NOLOGIN`/password-login, no `BYPASSRLS`, and doesn't own the tables (the migration role does) — so it's correctly subject to RLS with no `FORCE RLS` needed. Now VERIFIED, not assumed.
+  - HIGH: §3.2's pgvector/HNSW post-filter recall caveat was also UNVERIFIED and C4 proceeded as settled. Can't be resolved on paper — turned into an explicit blocking sub-task of C4 (measured recall test against a real multi-org local corpus before C4 is considered done; §3.2's own fallback — btree `org_id` index + exact scan — if recall doesn't hold).
+  - HIGH: the background-task upload path (`_process_upload_background` in `app/api/documents.py`) opens its own DB connection and never sets `app.user_id` — under C2's RLS this breaks the real embedding-write path outright (every INSERT rejected, no actor). Fixed in the design: the route captures the already-verified `org_admin` principal and `org_id` at schedule time and threads both into the background task, which calls `set_acting_user` on its own connection before any write.
+  - HIGH: the plan had zero audit coverage for vault access, contradicting §6's own stated reason for building the audit infra in B3. Added `doc.upload`/`doc.view`/`query.search` `audit_write()` calls with named JSON payloads (query text itself deliberately excluded from the payload — a question may contain draft content, and org_id + chunk_ids + not_in_corpus is enough to reconstruct what happened without storing the raw text).
+  - MED/LOW: added an explicit cross-phase column/state precondition table, and specified migration 0007's wipe order (`chunks` deleted before `document_uploads`, both before the rename and the new NOT NULL/FK constraints are added) — low risk since both tables hold only test fixtures locally. *(Superseded by #188: 0007 now refuses to run over existing rows instead of deleting them.)*
+Why: the three product-policy answers needed to exist before the RLS predicate or the route guard were written, not after (#1 and #3 both change the actual predicate text); the review pass is the project's standing rule for any multi-layer phase design, done now specifically because skipping it is what let five HIGH-severity implementation bugs through on a prior project at the same stage.
+Date: 2026-11-05
+
+## #182 — Phase C uploads: `upload://{org_id}/{file_hash}` supersedes #99's `upload://<sha256>`; org_id threaded as a parameter, `Chunk` unchanged
+
+Decision (Phase C layers C1/C3, DECISIONS #181): an uploaded document's chunks carry `source_url = upload://{org_id}/{file_hash}`, and `chunk_id`'s hash input folds in `org_id`. That supersedes #99's `upload://<sha256>` convention (the C1 review asked for this note). The same bytes uploaded by two orgs are two documents with two independent chunk sets, never a shared row. `org_id`/`document_id` are required parameters of `chunk_uploaded_document()` and `embed_and_insert_chunk(s)`, not fields on `Chunk`.
+- **Deviation from §15's wording**, which said `Chunk` would gain `org_id`: `Chunk` (app/chunking/base.py) is shared by every chunker, and only uploads are org-scoped today. Widening it would force every future chunker to carry a tenant tag.
+Why: #99's convention would make a chunk's id and URL identical across orgs, so two tenants' copies of one file could collide on one row.
+Date: 2026-11-29
+
+## #183 — Phase C vault access is audited on every outcome; local tests must run as `app_runtime`, not `get_connection()`
+
+Decision (Phase C layer C3, built and reviewed in commit 2162739):
+- **Audit rows.** `doc.upload` is written on every upload, including the already-completed short-circuit. `doc.view` is written on a successful `/sources` read only. `query.search` is written for every search past the org check, failed ones included, with an added `outcome` field: `answered`, `ungrounded`, or the refusal's HTTP status. A failure after retrieval has still read org content and may have sent it to OpenAI. `query.search.chunk_ids` holds the ids actually returned to the caller. The question text is never in an audit payload. Audit writes fail closed: no content leaves without its row.
+- **Test identity.** Locally, `get_connection()` logs in as the compose superuser (`cba_dev`: superuser, BYPASSRLS, member of `app_privileged`), so nothing run through it is under RLS. Before C3, tests that said they ran "under RLS" didn't. `tests/conftest.py`'s `tenant`/`make_tenant` logs in as real `app_runtime`, and the API route tests use that login per request. Any future test meant to prove RLS has to use it too. (Deployed, the API's own login is `app_runtime`; this gap is local-only.)
+- **Open, for Amber:**
+  1. Should `query.search.chunk_ids` be the retrieved set (what was read and sent to the model provider) rather than the returned/cited set? **Settled: the retrieved set (#187).**
+  2. App logs (`logger.* "query %r"`) still record question text, while #181's minimization rule covers only the audit payload.
+  3. The static UI (app/api/static/app.js) still calls the pre-C3 paths. It has had no sign-in since #169, so it was already unable to reach any protected route. It needs an org picker once browser sign-in exists (#162).
+Why: the audit trail is the record of who read an org's files. A search that errored after retrieval is exactly the event a trail must not lose. The test-identity gap is recorded because it silently voided RLS claims once already.
+Date: 2026-11-29
+
+## #184 — Org-scoped retrieval uses an exact scan over one org's rows, never the HNSW index (measured)
+
+Decision (Phase C layer C4, commit c6ccb74): `retrieve()` ranks only the one requested org's chunks (`org_id` is a required keyword; a missing, pooled or non-UUID value is refused before any embedding call). Ranking runs inside a `MATERIALIZED` CTE, a planner fence, so the HNSW index can't be chosen for this query at any table size. Migration 0009 adds btree `chunks_org_id_idx`. `chunk_id` breaks distance ties. The citation lookup carries the same org filter.
+- **Measured** (design §3.2's caveat, the C4 blocking sub-task). Local pgvector 0.8.6, one 40-chunk org among 4,540 chunks, 3 noise orgs on shared topics, synthetic clustered vectors, 20 queries, recall@40 against exact ground truth.
+  - The planner's own choice at that size is an exact scan: recall 1.000.
+  - **HNSW forced:** 0.039 at the default `ef_search=40` (1.6 of 40 rows returned), 0.229 at 400. The org filter applies after the index scan, so a small org's pool starves.
+  - Iterative scans gave 1.000 (relaxed) and 0.995 (strict). They need pgvector >= 0.8 on RDS, which can't be checked while AWS is suspended (#180), plus a per-session setting.
+- **Cost:** the review measured 72 ms for 3,000 rows in one org, no spill. Cost grows linearly in one org's chunk count, which is fine at 5-10 applications/month.
+- **Left as-is:** the HNSW index (0003) stays in place, unused by retrieval. Dropping it is a separate call. Revisit with iterative scans only if a single org's corpus outgrows an exact scan.
+- **Not verified:** RDS's pgvector version; plans for a tiny org inside a very large table; real embeddings.
+Why: correctness for small orgs can't depend on the planner happening to pick a seq scan at today's table size. The design doc's own fallback was correct by construction, and the measurement showed the risk is real rather than theoretical.
+Date: 2026-11-29
+
+## #185 — Upload and per-chunk advisory locks are keyed 64-bit on the org, not on file or chunk alone
+
+Decision (Phase C layer C5): `upload_document()`'s lock key is `hashtextextended(org_id || ':' || file_hash, 0)`, and `embed_and_insert_chunk()`'s per-chunk key is `hashtextextended(org_id || ':' || chunk_id, 0)`. Both were 32-bit `hashtext` of the file hash or chunk_id alone. Identical bytes uploaded by two orgs no longer wait on each other's lock, and each org pays for its own embeddings (no shared cache, §2).
+- **Deviation from §15**, which named `hashtext` (32-bit). A prober holds the candidate file, so its hash isn't secret. What blocks an aimed collision, which would bring the timing tell back, is key width: about 2^64 tries against about 2^32, which is cheap since `hashtext` is public. The per-chunk lock matters most here because it is held across the embedding API call (C5 review MED-1).
+- **Tests** observe the lock wait itself in `pg_locks`, not wall-clock timing. Org B's identical upload never waits while org A holds its lock, and a same-org duplicate always does. Mutation-checked both ways.
+Why: §2/§15's named leak — "two orgs uploading the same bytes would serialize on each other, which leaks through timing that the other org already has that file."
+Date: 2026-11-29
+
+## #186 — Phase C leak acceptance: two layers per identity, plus structural guards against a future unguarded vault path
+
+Decision (Phase C layer C6): `tests/api/test_vault_leaks.py` is Phase C's acceptance suite. Every identity acts through a real `app_runtime` login, so every case exercises both the route guard and RLS. The local superuser connection bypasses RLS (#183), so it is never used for these checks.
+- **Covered there:**
+  - Org B asking org A's exact question gets `not_in_corpus`. B's pool has no A rows at the SQL level, even when B names A's org_id, and the model is never called.
+  - Identical bytes from two orgs make two independent document/chunk sets, and each org pays for its own embeddings.
+  - A person who administers both orgs, uploading A's already-completed bytes to B, gets a fresh 202 for B, never a replay of A's document. The C6 review found this case missing: rewriting the upload pre-check to `org_id = %s OR true` left the suite green.
+  - Seven identities reach nothing: the four non-admin roles, an active support grant, a platform admin with no membership or grant, and another org's admin. Each gets a 403 on every vault route; on direct `app_runtime` SQL, zero rows, an INSERT refused with the row-level-security error specifically, and zero-row UPDATE/DELETE. Each case first proves its identity really exists and that the seed is visible to the real org_admin.
+- **Structural guards:**
+  - Every `/orgs/{org_id}/...` route outside the admin/invitation modules must depend on `require_org_admin`. A new vault route, such as a future export, fails the suite until it is guarded, whatever module it lives in.
+  - The admin/invitation modules may not import retrieval, the embedding pipeline, chunking or the vault route modules.
+  - SQL touching `documents`/`chunks` may appear only in an explicit, commented allow-list of modules (docstrings excluded).
+- **Covered elsewhere** (verified by the review):
+  - /sources 404 across orgs, including for a dual-org admin (test_sources.py)
+  - the background upload committing under RLS (test_documents.py)
+  - no cross-org lock wait (test_documents.py, #185)
+  - an unidentified connection seeing nothing (test_vault_rls.py)
+- **Not covered:**
+  - §3.3's "an expired assignment loses access" (assignments arrive in Phase D)
+  - exports (none exist; the route-inventory guard is what protects them)
+  - log output was not audited for other orgs' content
+Why: §15 makes C6 Phase C's acceptance gate, and CLAUDE.md bars real partner documents on a deployed instance until it has shipped. The structural guards exist because the most likely future leak is a new route nobody remembered to guard.
+Date: 2026-11-30
+
+## #187 — `query.search` audits the retrieved set, on every outcome
+
+Settles open question 1 from #183. `query.search.chunk_ids` is now every chunk the search read and handed to the model provider, in retrieval rank order, cited or not. Before, it held only the cited chunks the caller was shown.
+- **Failures after retrieval** (ungrounded, generation errors, OpenAI errors) now log what was read too; before, they logged `[]`. `answer_query()` gained an `on_retrieved` callback that runs before generation, so the route still knows the retrieved ids when generation raises.
+- **Failures before retrieval finishes** (embedding errors) still log `[]`: nothing was read.
+- **An answer withheld after retrieval** (citation lookup or audit write failed) still gets a best-effort `outcome="500"` row with the retrieved ids (whole-branch review M1).
+- **Fail-closed, stated precisely:** an answer never leaves without its audit row. A *refused* search's row is best-effort: if that write itself fails, it's logged, not retried, so a refused search can in that rare case read and send content with no row (review L2). This narrows #183's "audit writes fail closed".
+- The cited set isn't stored separately; the caller's response carries it, and it's always a subset of the retrieved set.
+Why: the audit's job is to record what org content left the database. The cited set under-records it: a search that read ten chunks and cited one sent all ten to the model provider.
+Date: 2026-11-30
+
+## #188 — Migration 0007 refuses to run over existing vault rows instead of deleting them
+
+0007 used to start with bare `DELETE FROM chunks; DELETE FROM document_uploads;`, on the assumption that both tables held only local test fixtures. That was true in prod on 2026-10-19 (#161), but prod kept accepting uploads on the shared-key route afterward, and nobody can check the current state while AWS is suspended (#180). Now 0007 locks both tables and counts them first. If either holds a row, it raises, and the runner rolls the whole migration back with nothing changed.
+- **Why not backfill:** a pre-0007 row has no org to assign, and guessing one would be a cross-org leak of its own.
+- **Why not archive automatically:** whether those rows are kept, assigned or archived is Amber's call (#161: "nothing is deleted"), not something a migration should decide silently.
+- **Editing an applied migration:** 0007 has never run on prod. Locally, the dev database's stored checksum for 0007 was updated once to match. A dev database that applied the old 0007 needs the same one-time update.
+- `report` now lists `public.document_uploads`, and the runbook's Phase C note says which of its lines must read 0 before migrating.
+Why: whole-branch review M2. A migration that silently destroys rows a customer paid to upload is the one failure a snapshot is the only defence against.
+Date: 2026-11-30
+
+## #189 — The real-documents gate reads "Phase C deployed there, plus HTTPS", not "Phase C shipped"
+
+CLAUDE.md's hard constraint said no real partner documents on a deployed instance "until Phase C's per-org retrieval scoping and its cross-org leak tests have shipped". Phase C's leak tests now pass on its branch, so "shipped" had become ambiguous. The constraint now says both gates in full: Phase C deployed to that instance, and that instance on HTTPS with a stable hostname (#162). Nothing is loosened: passing tests on a branch protect nobody while the live instance runs the Phase A build, which searches every org's documents.
+Why: design §15's C7 asks for this note once C6 passes, still separately gated on HTTPS.
+Date: 2026-11-30
+
+## #190 — A chunk's document must belong to the chunk's own org (migration 0010)
+
+0007 gave `chunks.document_id` a single-column foreign key. Foreign-key checks ignore RLS, so as org A's admin, a chunk pointing at org B's real `document_id` was accepted while a random id was refused. That's an existence oracle for B's ids, and it let A's row hang off B's document (blocking B from deleting it). No app path did this; it needed direct `app_runtime` SQL.
+- 0010 replaces it with a composite foreign key on `(document_id, org_id)`. Another org's document and a nonexistent one now fail with the same error, DETAIL included.
+- The same oracle also ran through `documents`' own primary key: `app_runtime` could insert or update a document with a `document_id` it chose, and a duplicate-key error meant "another org has this id". 0010 makes INSERT/UPDATE on `documents` column-level, never `document_id`, so the database always picks it. The app's writes never set it. UPDATE also leaves out `org_id`, `file_hash` and `uploaded_at`, so 0008's `documents` org_id trigger now guards privileged sessions only. **A column added to `documents` later needs its own explicit grant**, or the app's writes to it fail with "permission denied".
+- 0010 first refuses to run if any chunk is already filed under another org's document, rather than failing on a raw error that prints both ids.
+- A trigger makes `chunks.document_id` immutable, like 0008 did for `org_id` (same system-job escape hatch). The pipeline's upsert never sets it, so no app path changes.
+- Not added: a composite index on `chunks (document_id, org_id)`. Deleting a document checks chunks through 0009's `org_id` index plus a filter, and no app path deletes documents today.
+- **Still open, not closed by 0010:** `chunks`' primary key is `chunk_id` alone, and `chunk_id` is computed from the org, the file and the chunk's position. A probe with direct SQL that knows another org's `org_id` and holds a candidate file can compute its chunk ids and test, through a duplicate-key or RLS error, whether that org uploaded it. Fix: primary key `(org_id, chunk_id)` with `ON CONFLICT (org_id, chunk_id)`. Logged as a follow-up, not done here. **Closed by 0011 (#192).**
+Why: whole-branch review L1. Defence in depth for the same isolation Phase C exists for.
+Date: 2026-12-01
+
+## #191 — The upload route is a plain `def`, so a lock wait holds one thread, not the event loop
+
+`POST /orgs/{org_id}/documents/upload` was `async def`, but every database call in it is blocking psycopg, including the wait on its advisory lock, keyed on `(org_id, file_hash)` (#114, #185). On the event loop, a same-org duplicate upload waiting on that lock froze every other request on that worker, other orgs' included. A test reproduced it: with the lock held, `/health` didn't answer within 5 seconds. Now the route is a plain `def` and reads the file with `file.file.read()`. FastAPI runs it in its threadpool, the same as `/query`.
+- No new information leaks across orgs either way: the lock key includes the org (#185), so another org never waits on it. This was a noisy-neighbour slowdown, not a timing tell.
+- No other route is `async def`; `lifespan` is the only async function in `app/api`.
+- **Remaining, smaller risk:** the threadpool (anyio's default, 40 threads) is shared by every sync route and sync dependency, `get_auth_context` and `/health` included. About 40 same-org duplicate uploads waiting at once would still starve the worker. That takes an org admin flooding their own uploads, and the lock is held only for the first upload's short transaction (embedding runs later, in the background), so it's accepted at this scale. If it ever matters, a `SET LOCAL lock_timeout` before the lock would bound the wait (not tested here).
+Why: whole-branch review L3.
+Date: 2026-12-01
+
+## #192 — `chunks`' primary key is `(org_id, chunk_id)` (migration 0011)
+
+#190 left this open. With `chunk_id` alone as the key, uniqueness was checked across every org, and that check ignores RLS. `chunk_id` is computed from the org, the file and the chunk's position, so a probe with direct SQL that knew another org's `org_id` and held a candidate file could compute its chunk ids, insert one under its own org, and read the error as "that org uploaded this file". A plain insert got a duplicate-key error; the app's upsert got an RLS error on the other org's row. Tests reproduced both before the fix.
+- 0011 makes the primary key `(org_id, chunk_id)`. Another org's `chunk_id` is now just a free id: the insert succeeds exactly like a random one, and the other org's row is untouched. Inside one org, `chunk_id` is still unique.
+- The upsert's conflict target is `(org_id, chunk_id)`, and the content-hash pre-check looks up by both, matching the key.
+- 0011 can't fail on existing rows: unique `chunk_id` implies unique `(org_id, chunk_id)`. Nothing references `chunks`' key. It rebuilds the key under a brief table lock; at this size that's fast.
+- Not done: dropping 0009's `chunks_org_id_idx`, which the new key now makes redundant. Separate decision. The retrieval plan test accepts either index, so dropping it won't break that test.
+- **Forward-only.** After 0011 an older build's `ON CONFLICT (chunk_id)` has no matching key, so its chunk writes fail. The startup schema check already refuses to run an older build against a newer database; rolling back means restoring the database, not just redeploying the old image.
+- `chunk_already_embedded` (no production caller, #154) also takes `org_id` now, so a privileged or multi-org session can't get a cross-org existence answer from it.
+Why: whole-branch review MED-2.
+Date: 2026-12-01
+
+## #193 — Org content stays out of logs and error responses
+
+A log audit of `app/` (57 `logger` calls) found no path that shows one org's data to another. It found two channels that could:
+- **`failure_reason` was raw exception text, and the client sees it** (as `previous_failure_reason` when the same file is uploaded again). A database error's text includes its DETAIL line with key values (checked: `Key (k)=(secret-value) already exists`). Every chunk/document constraint is org-scoped since 0010/0011, so today those values are the caller's own, but one cross-org constraint or library error would ship another org's data straight to the client. Now `failure_reason` is one of four fixed, plain sentences chosen by stage (couldn't read the file, no text, some parts failed, something went wrong). The exception goes to the server log only, with `org_id` and `file_hash`. The empty-file error now names the `file_hash`, not the file name, since that text is logged.
+- **Logs carried org-private content with no `org_id`:** the search question in 12 log lines, the file name in one, and the model's raw output (which quotes the org's documents) through exception text. Every org shares one log group. Now search logs carry `org_id` and the question's length; generation and retrieval, which don't know the org, drop the question entirely; the chunker logs `org_id` and `file_hash` instead of the file name; `query.py` logs generation-validation errors by type only; generation's citation logs keep real retrieved `chunk_id`s and replace anything else the model wrote with a placeholder, since a non-id citation can quote the org's documents.
+- **Retention:** nothing set how long the log group keeps logs, so it kept them forever. The runbook's new step 0d sets 30 days. Not applied: the account is suspended (#180).
+- **Database errors** reported by the server log their type and primary message only (`app/log_safety.py`), never DETAIL: DETAIL carries key values, or for a NOT NULL/CHECK violation the whole row, which for `chunks` includes document text. The primary message can still carry a bad input value. Client-side errors (refused or closed connection, timeout) have no DETAIL and keep their full message for diagnosis. A search's database error is caught before the catch-all, whose traceback would print DETAIL.
+- **Still in logs, on purpose:** identifiers (`org_id`, `file_hash`, `chunk_id`, Cognito `sub`), full tracebacks for unexpected errors, OpenAI error messages, and parser (pypdf/python-docx) error messages. Operator-only, and they age out once retention is set.
+- **Not checked:** who can read the log group (AWS suspended); whether OpenAI or parser error messages ever quote request or file text; `scripts/` and the worker; no test drives the retrieval token-budget log or the chunker's oversized-group log. Existing `failure_reason` rows keep their old text until that file is uploaded again; prod holds no real org documents yet.
+Why: log audit after the whole-branch review (F1, F2, F3).
+Date: 2026-12-01

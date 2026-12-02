@@ -40,21 +40,32 @@ section, so a very long section can still produce more than one chunk,
 each still labeled back to its heading. PDF, TXT, and DOCX-without-
 headings all fall back to treating the whole document as one section.
 
-Identity/attribution (directive, already decided): Attribution.now() with
-source_url=f"upload://{file_hash}" and published_date=None (an uploaded
-document has no independently known publish date). chunk_id is derived
-from file_hash + a document-global, position-based group index (plus the
-heading text when known, for readability/debugging) via make_chunk_id —
-never from chunk text — so re-processing the same bytes (the 'failed'-row
-retry path in app/api/documents.py) always reproduces the same chunk_ids
-and upserts cleanly via app.embeddings.pipeline.embed_and_insert_chunk's
-existing ON CONFLICT logic, rather than duplicating rows.
+Identity/attribution (directive, already decided; updated for Phase C
+layer C1, DECISIONS #181): Attribution.now() with
+source_url=f"upload://{org_id}/{file_hash}" and published_date=None (an
+uploaded document has no independently known publish date). The org_id
+fold-in matches design/GRANT_APP_DESIGN.md §2/§15's source_url convention
+— the same file_hash uploaded by two different orgs must not produce the
+same source_url (and therefore not the same chunk_id either; see
+make_chunk_id below), since chunks.org_id NOT NULL/UNIQUE(org_id,
+file_hash) (migration 0007) now treats those as two separate documents.
+chunk_id is derived from org_id + file_hash + a document-global,
+position-based group index (plus the heading text when known, for
+readability/debugging) via make_chunk_id — never from chunk text — so
+re-processing the same bytes for the same org (the 'failed'-row retry path
+in app/api/documents.py) always reproduces the same chunk_ids and upserts
+cleanly via app.embeddings.pipeline.embed_and_insert_chunk's existing ON
+CONFLICT logic, rather than duplicating rows. `chunk_uploaded_document`
+therefore now takes `org_id` as a required keyword argument — nothing
+upstream threads a real one yet (that's C3/C5's job; see this layer's
+blockers), so every caller must supply it explicitly rather than this
+function silently defaulting it to anything.
 
 A completely empty/whitespace-only parsed document raises
 EmptyDocumentError rather than silently producing zero chunks
 (.claude/rules/data.md's fail-loud rule, applied here to uploaded
 content exactly as it applies to crawled content) — the upload endpoint
-surfaces this as the upload's failure_reason.
+maps it to a fixed "no readable text" failure_reason (DECISIONS #193).
 
 Known, deliberately-deferred edge case: a DOCX heading immediately
 followed by another heading (or by end-of-document) with zero body
@@ -299,6 +310,7 @@ def chunk_uploaded_document(
     filename: str,
     file_hash: str,
     kind: str,
+    org_id: str,
     target_chars: int = CHUNK_TARGET_SIZE_CHARS,
 ) -> list[Chunk]:
     """Parses `raw_bytes` per `kind` ("pdf" | "docx" | "txt" — already
@@ -306,11 +318,20 @@ def chunk_uploaded_document(
     returns a list of Chunk objects ready for
     app.embeddings.pipeline.embed_and_insert_chunk.
 
+    `org_id` (required, Phase C layer C1, DECISIONS #181): folded into
+    both the attribution source_url and the chunk_id hash input (see
+    module docstring) so the same bytes uploaded by two different orgs
+    never collide on chunk_id. No default — nothing upstream threads a
+    real org_id yet (that gap is named in this layer's blockers; the
+    caller in app/api/documents.py's `_process_upload_background` has no
+    org_id to pass today), so a caller must supply one explicitly rather
+    than this function silently guessing.
+
     Raises EmptyDocumentError if the document parses to zero non-empty
     paragraphs. Raises whatever pypdf/python-docx raise for a genuinely
     corrupt file (not caught here — the caller, the background upload
-    task, is what turns any exception into the upload's stored
-    failure_reason)."""
+    task, maps any exception to one of a few fixed failure_reason
+    sentences, DECISIONS #193)."""
     if kind == "pdf":
         sections = [(None, _paragraphs_from_pdf(raw_bytes))]
     elif kind == "txt":
@@ -323,10 +344,11 @@ def chunk_uploaded_document(
     non_empty_sections = [(heading, paras) for heading, paras in sections if paras]
     if not non_empty_sections:
         raise EmptyDocumentError(
-            f"{filename!r} parsed to zero non-empty paragraphs — nothing to chunk"
+            f"upload {file_hash} parsed to zero non-empty paragraphs — nothing to chunk"
+            # file_hash, not the file name: this text reaches the shared log (#193).
         )
 
-    attribution = Attribution.now(f"upload://{file_hash}")
+    attribution = Attribution.now(f"upload://{org_id}/{file_hash}")
     chunks: list[Chunk] = []
     group_index = 0
 
@@ -387,12 +409,14 @@ def chunk_uploaded_document(
             is_degraded_split = len(pieces) > 1
             if is_degraded_split:
                 logger.warning(
-                    "chunk_uploaded_document: a %d-char group in %r exceeded "
+                    "chunk_uploaded_document: a %d-char group in org_id=%s "
+                    "file_hash=%s exceeded "
                     "the %d-char safety ceiling after normal grouping — "
                     "applying the sentence/hard-split fallback into %d "
                     "piece(s) rather than failing the whole upload",
                     len(text),
-                    filename,
+                    org_id,
+                    file_hash,
                     MAX_SAFE_CHUNK_TEXT_CHARS,
                     len(pieces),
                 )
@@ -411,7 +435,7 @@ def chunk_uploaded_document(
                 identity = (
                     f"{identity_base}:split{piece_index}" if is_degraded_split else identity_base
                 )
-                chunk_id = make_chunk_id(f"upload://{file_hash}", "uploaded_document", identity)
+                chunk_id = make_chunk_id(f"upload://{org_id}/{file_hash}", "uploaded_document", identity)
 
                 chunks.append(
                     Chunk(

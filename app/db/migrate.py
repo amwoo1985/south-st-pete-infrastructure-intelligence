@@ -209,6 +209,9 @@ def report(conn: psycopg.Connection) -> list[str]:
     with conn.cursor() as cur:
         for schema, table in (
             ("public", "chunks"),
+            ("public", "documents"),
+            # Pre-0007 name of documents: 0007 refuses to run while this
+            # holds rows (DECISIONS #188), so report shows it up front.
             ("public", "document_uploads"),
             ("public", "crawl_runs"),
             ("public", "granicus_transcription_jobs"),
@@ -229,10 +232,10 @@ def report(conn: psycopg.Connection) -> list[str]:
             cur.execute("SELECT doc_type, count(*) FROM chunks GROUP BY doc_type ORDER BY doc_type")
             for doc_type, n in cur.fetchall():
                 lines.append(f"  chunks doc_type={doc_type}: {n}")
-        if any(line.startswith("document_uploads:") and "does not exist" not in line for line in lines):
+        if any(line.startswith("documents:") and "does not exist" not in line for line in lines):
             cur.execute(
                 "SELECT original_filename, status, chunk_count, uploaded_at "
-                "FROM document_uploads ORDER BY uploaded_at"
+                "FROM documents ORDER BY uploaded_at"
             )
             for name, status, n, at in cur.fetchall():
                 lines.append(f"  upload: {name!r} status={status} chunks={n} uploaded_at={at.isoformat(timespec='minutes')}")

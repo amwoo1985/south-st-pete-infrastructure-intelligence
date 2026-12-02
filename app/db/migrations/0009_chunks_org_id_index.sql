@@ -1,0 +1,20 @@
+-- Phase C, layer C4 (DECISIONS #181, design/GRANT_APP_DESIGN.md §3.2/§15):
+-- btree index on chunks.org_id, so org-scoped retrieval
+-- (app/rag/retrieval.py) reads only the one org's rows and ranks them with an
+-- exact distance sort.
+--
+-- Why not the HNSW index: §3.2's caveat, measured locally (pgvector 0.8.6,
+-- one 40-chunk org among 4,540 chunks, 20 queries, recall@40 against exact
+-- ground truth). With the HNSW index forced, the org filter is applied AFTER
+-- the index scan: recall 0.039 at the default hnsw.ef_search=40 (1.6 rows
+-- returned of 40), 0.229 even at ef_search=400. The planner happens to pick an
+-- exact scan at today's size, but nothing keeps it there as the table grows.
+-- pgvector >= 0.8's iterative scans fix it (recall 1.000 relaxed / 0.995
+-- strict) but need a per-session setting and a pgvector version on RDS that
+-- can't be checked while the AWS account is suspended (#180). The per-org
+-- corpus is small (5-10 applications/month), so an exact scan over one org's
+-- rows is cheap and correct by construction.
+--
+-- The HNSW index (0003) is left in place: nothing else reads it today, but
+-- dropping it is a separate decision, not part of this layer.
+CREATE INDEX chunks_org_id_idx ON chunks (org_id);

@@ -6,7 +6,7 @@ For whoever is running this next, with no one to ask. Do the steps in order. Ste
 
 - The `south-st-pete-api` service runs task definition `:7`, image `1c3a804` (the Phase A build, DECISIONS #161/#167), against the encrypted RDS instance `applied-db`.
 - The database schema is at migration **0003**. This release applies **0004** (users), **0005** (organizations, memberships, support access, audit log) and **0006** (invitations).
-- This release also adds the Cloudflare Tunnel (DECISIONS #177, #178): `https://app.getapplied.org` reaches the api through a `cloudflared` container in the api task, and step 5b then closes the api's inbound firewall. The tunnel gives HTTPS and a stable hostname, but the browser sign-in pages are still B5, so nobody can sign in from a browser yet (DECISIONS #162), and so after this release the deployed instance cannot upload or query. That is expected (DECISIONS #169). No real partner documents go on it until Phase C.
+- This release also adds the Cloudflare Tunnel (DECISIONS #177, #178): `https://app.getapplied.org` reaches the api through a `cloudflared` container in the api task, and step 5b then closes the api's inbound firewall. The tunnel gives HTTPS and a stable hostname, but the browser sign-in pages are still B5, so nobody can sign in from a browser yet (DECISIONS #162), and so after this release the deployed instance cannot upload or query. That is expected (DECISIONS #169). No real partner documents go on it until Phase C is deployed on it (DECISIONS #189).
 
 ## Before you start
 
@@ -60,6 +60,10 @@ If the secret is ever deleted and recreated its ARN changes: update `CLOUDFLARE_
 
 The task pulls cloudflared from this account's private ECR by digest, so a Docker Hub rate limit can't stop a task from starting. `export AWS_PROFILE=south-st-pete`, Docker running (with buildx), then `bash infra/mirror_cloudflared.sh`. Needs ECR push rights for the deploy user (it already pushes the app image; the pull-through-copy itself has not been run yet). It copies the image named in `infra/CLOUDFLARED_PIN`, checks that ECR reports the same digest, and refuses to overwrite a tag that has a different digest. If ECR reports a different digest it stops: do not register task definitions until that is understood. It also warns if the repository has a lifecycle policy: make sure the policy cannot expire the `cloudflared-<version>` tag, or the api would stop starting some day. `register_app_taskdefs.sh` refuses to run if the digest is not in ECR.
 
+## Step 0d: log retention (admin login; once)
+
+Every org's requests log to one group, `/ecs/south-st-pete-app`, and nothing in `infra/` sets how long it keeps them, so by default it keeps them forever (DECISIONS #193). Set 30 days: `aws logs put-retention-policy --log-group-name /ecs/south-st-pete-app --retention-in-days 30`, then confirm with `aws logs describe-log-groups --log-group-name-prefix /ecs/south-st-pete-app --query 'logGroups[].retentionInDays'` (must print `[30]`). Not yet run: the account is suspended (#180). Whether the deploy user may run it is unverified, so use the admin login.
+
 ## Steps 1 to 6: ship the release (deploy user)
 
 1. `bash infra/build_push_app_image.sh` builds and pushes the image and prints the tag (the git short SHA).
@@ -93,6 +97,8 @@ Then **stop the rehearsal task at once** (it reuses the live token and would ans
    bash infra/run_migration.sh up
    ```
    `up` applies 0004, 0005 and 0006 as the database owner and prints the log. If it fails with a lock timeout, the live api held a lock: wait a minute and run it again.
+
+   **Phase C (0007-0009), when it rolls out:** 0007 refuses to run if `document_uploads` or `chunks` hold any row. Those rows predate orgs and have no org to assign, so 0007 stops and changes nothing rather than deleting them (DECISIONS #188). If `up` fails with "0007 refuses to run", stop: the rows need an explicit decision from Amber (assign them an org, or archive them) before anyone re-runs it. Check `report` before the snapshot, so you know up front: the `public.document_uploads` and `public.chunks` lines must both say 0 rows (`archive.document_uploads` is the old archived corpus and doesn't count). 0007 locks both tables first, so a lock timeout there means the live api was mid-upload: wait and run it again, same as above.
 4. Update the service, then wait for it to settle:
    ```
    aws ecs update-service --cluster south-st-pete-dev --service south-st-pete-api --task-definition south-st-pete-api:<new revision>
@@ -101,7 +107,7 @@ Then **stop the rehearsal task at once** (it reuses the live token and would ans
    The new api task has two containers. If it never becomes stable, read the `cloudflared` log stream first (bad secret ARN or role policy are the usual causes). The old task keeps running meanwhile, and the firewall is still open.
 5. Check through the tunnel. Do not start until `aws ecs wait services-stable` has returned **and** the new task shows RUNNING with both containers (`south-st-pete-api` and `cloudflared`):
    - `curl -sS https://app.getapplied.org/health` answers `{"status":"ok","db":"ok"}`.
-   - `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://app.getapplied.org/query -H 'content-type: application/json' -d '{"question":"x"}'` prints 401 (no token). Any other code, including a Cloudflare challenge page, is a failure to investigate (how Cloudflare treats curl here is unverified).
+   - `curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://app.getapplied.org/query -H 'content-type: application/json' -d '{"question":"x"}'` prints 401 (no token). Any other code, including a Cloudflare challenge page, is a failure to investigate (how Cloudflare treats curl here is unverified). On a Phase C build there is no `/query` (it answers 405); test `POST https://app.getapplied.org/orgs/00000000-0000-0000-0000-000000000000/query` instead, which must also print 401 (checked locally: auth runs before the org check).
    - CloudWatch log group `/ecs/south-st-pete-app` has streams with prefix `api` (started, no `MigrationError`) and `cloudflared` (registered connections, **no `eyJ` text**).
    - The firewall is still open at this point, so if the sidecar misbehaves the api is still reachable at its task IP (find it through the task's network interface; it changes on every restart) and nothing is lost.
 

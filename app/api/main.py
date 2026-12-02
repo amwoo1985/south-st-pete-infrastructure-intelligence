@@ -1,5 +1,6 @@
 """FastAPI application entrypoint. Wires together the endpoints
-(POST /query, GET /health, GET /sources/{doc_id}, POST /documents/upload, and the
+(GET /health, the org-scoped vault routes POST /orgs/{org_id}/query, GET
+/orgs/{org_id}/sources/{doc_id}, POST /orgs/{org_id}/documents/upload, and the
 organization/membership/support-grant routes in app/api/admin.py) over the already-built RAG
 pipeline (app/rag/pipeline.py) and embeddings pipeline
 (app/embeddings/pipeline.py).
@@ -63,8 +64,8 @@ app.include_router(invitations.router)
 
 # Static UI (DECISIONS #105) — plain HTML/JS/CSS served by this same app,
 # no separate container. Mounted at "/" LAST, after every API router
-# above: Starlette matches routes in registration order, so /query,
-# /health, /sources/{doc_id}, /documents/upload (and FastAPI's own
+# above: Starlette matches routes in registration order, so /health and
+# the /orgs/{org_id}/... vault routes (and FastAPI's own
 # /docs, /openapi.json, added at FastAPI() construction time, earlier
 # still) all match their explicit routes first. This Mount only catches
 # whatever's left — index.html at "/" (html=True serves it for any path

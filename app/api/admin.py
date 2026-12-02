@@ -49,6 +49,7 @@ from datetime import timedelta, timezone
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 from app.auth.context import AuthContext, get_auth_context
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("api.admin")
 
@@ -191,9 +192,9 @@ def _db_error(exc: psycopg.Error, what: str) -> HTTPException:
     if isinstance(exc, (pgerr.SerializationFailure, pgerr.DeadlockDetected)):
         return HTTPException(status.HTTP_409_CONFLICT, "Another change was in progress. Please try again.")
     if isinstance(exc, (pgerr.OperationalError, pgerr.InterfaceError)):
-        logger.error("%s: database unavailable: %s", what, exc)
+        logger.error("%s: database unavailable: %s", what, exc_summary(exc))
         return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "The service is unavailable right now. Please try again.")
-    logger.error("%s: unexpected database error: %s", what, exc)
+    logger.error("%s: unexpected database error: %s", what, exc_summary(exc))
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "An internal error occurred. Please try again later.")
 
 
@@ -201,7 +202,7 @@ def _rollback(conn) -> None:
     try:
         conn.rollback()
     except psycopg.Error as exc:  # a dead connection must not mask the mapped error
-        logger.error("rollback failed: %s", exc)
+        logger.error("rollback failed: %s", exc_summary(exc))
 
 
 def _run(ctx: AuthContext, what: str, fn):

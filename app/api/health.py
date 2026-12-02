@@ -23,6 +23,7 @@ from fastapi import APIRouter, Response
 
 from app.api.schemas import HealthResponse
 from app.db.connection import get_connection
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("api.health")
 
@@ -43,7 +44,7 @@ def health(response: Response) -> HealthResponse:
     except Exception as exc:
         # Never leak the raw exception into the response body — log full
         # detail server-side, return the generic degraded shape.
-        logger.error("health check: database unreachable: %s", exc)
+        logger.error("health check: database unreachable: %s", exc_summary(exc))
         # Set a real non-200 status alongside the JSON body, not just
         # "degraded" in the payload with a 200 wrapper: infra tooling
         # (Fargate/ECS task health checks, uptime monitors) commonly keys

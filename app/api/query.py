@@ -57,16 +57,22 @@ generate_answer() itself).
 from __future__ import annotations
 
 import logging
+import uuid
+from uuid import UUID
 
 import openai
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException
+from psycopg.types.json import Jsonb
 
 from app.api.dependencies import get_openai_client
-from app.auth.context import AuthContext, get_auth_context
+from app.api.org_scope import require_org_admin
+from app.auth.context import AuthContext
 from app.api.schemas import Citation, QueryRequest, QueryResponse
 from app.embeddings.client import EmbeddingInputTooLargeError, EmbeddingValidationError
 from app.rag.generation import GenerationValidationError, UngroundedAnswerError
 from app.rag.pipeline import answer_query
+from app.log_safety import exc_summary
 
 # See module docstring's UngroundedAnswerError section for why this is
 # its own string, not app.rag.generation.NOT_IN_CORPUS_ANSWER.
@@ -86,10 +92,11 @@ router = APIRouter()
 _CITATION_COLUMNS = ("chunk_id", "doc_type", "section_label", "source_url", "published_date")
 
 
-@router.post("/query", response_model=QueryResponse)
+@router.post("/orgs/{org_id}/query", response_model=QueryResponse)
 def query(
+    org_id: UUID,
     req: QueryRequest,
-    ctx: AuthContext = Depends(get_auth_context),
+    ctx: AuthContext = Depends(require_org_admin),
     client: openai.OpenAI = Depends(get_openai_client),
 ) -> QueryResponse:
     """Sync route (no `async def`): every call in the chain below —
@@ -97,10 +104,30 @@ def query(
     there is nothing to `await`. FastAPI runs a sync `def` route in a
     worker thread automatically, which is the correct behavior here
     rather than wrapping already-sync calls in async machinery that buys
-    nothing."""
+    nothing.
+
+    Org-scoped (Phase C layers C3/C4, DECISIONS #181): gated by
+    app.api.org_scope.require_org_admin, so only org_id's own org_admin
+    reaches this, and org_id is passed down to retrieve() (filter before
+    rank) and to the citation lookup — exactly one org per request
+    (Amber's answer #2), even for a person who administers several."""
     conn = ctx.conn
+    # What retrieval read, captured before generation runs, so a failure
+    # after retrieval still audits the chunks that were read and sent to
+    # the model provider (DECISIONS #187). Empty if retrieval never finished.
+    retrieved: list[str] = []
+
+    def _record_retrieved(retrieval) -> None:
+        retrieved[:] = [c.chunk_id for c in retrieval.chunks]
+
     try:
-        result = answer_query(conn, client, req.question)
+        result = answer_query(
+            conn,
+            client,
+            req.question,
+            retrieve_kwargs={"org_id": org_id},
+            on_retrieved=_record_retrieved,
+        )
     except UngroundedAnswerError as exc:
         # Exhausted the bounded corrective retry (DECISIONS #143) without
         # ever producing a citation the code trusts. See module docstring
@@ -112,18 +139,34 @@ def query(
         # Logged at ERROR (unchanged) so this is still visible server-side
         # even though the client sees a calm, non-error answer shape.
         logger.error(
-            "query %r: ungrounded-answer contract violation after exhausted "
+            "query org_id=%s (%d-char question): ungrounded-answer contract violation after exhausted "
             "corrective retries — returning not_in_corpus=True with the "
             "distinct 'inconclusive' wording, not a 502 (DECISIONS #144): %s",
-            req.question,
-            exc,
+            org_id,
+            len(req.question),
+            # Type only: the message quotes the model's raw output, which
+            # quotes the org's documents (DECISIONS #193).
+            type(exc).__name__,
         )
+        # Still a search by a named person — audited the same as any
+        # other completed /query, just with nothing cited.
+        try:
+            _audit_search(conn, org_id, retrieved, not_in_corpus=True, outcome="ungrounded")
+            conn.commit()
+        except Exception as audit_exc:
+            _raise_audit_failure(conn, org_id, audit_exc, retrieved)
         return QueryResponse(answer=_UNGROUNDED_ANSWER, citations=[], not_in_corpus=True)
     except GenerationValidationError as exc:
         # Chat completion response wasn't valid JSON / didn't match the
         # required shape — same upstream-contract-violation family as
         # above, just a different failure point in generation.
-        logger.error("query %r: generation output validation failed: %s", req.question, exc)
+        logger.error(
+            "query org_id=%s (%d-char question): generation output validation failed: %s",
+            org_id,
+            len(req.question),
+            type(exc).__name__,  # type only: the message quotes model output (#193)
+        )
+        _audit_failed_search(conn, org_id, 502, retrieved)
         raise HTTPException(
             status_code=502,
             detail="The language model returned an invalid response. Please try again.",
@@ -132,7 +175,8 @@ def query(
         # Embeddings API returned a malformed response shape — same
         # "upstream sent something we can't trust" family, different
         # upstream call.
-        logger.error("query %r: embedding response validation failed: %s", req.question, exc)
+        logger.error("query org_id=%s (%d-char question): embedding response validation failed: %s", org_id, len(req.question), exc)
+        _audit_failed_search(conn, org_id, 502, retrieved)
         raise HTTPException(
             status_code=502,
             detail="The embedding service returned an invalid response. Please try again.",
@@ -140,7 +184,8 @@ def query(
     except EmbeddingInputTooLargeError as exc:
         # This one IS the client's fault (their question text was too
         # long to embed) — 400, not 502/500.
-        logger.warning("query %r: question too long to embed: %s", req.question, exc)
+        logger.warning("query org_id=%s (%d-char question): question too long to embed: %s", org_id, len(req.question), exc)
+        _audit_failed_search(conn, org_id, 400, retrieved)
         raise HTTPException(
             status_code=400,
             detail="Question is too long to process. Please shorten it and try again.",
@@ -148,17 +193,20 @@ def query(
     except openai.RateLimitError as exc:
         # answer_query()'s own retry/backoff already ran and exhausted
         # its attempts before this reached us.
-        logger.warning("query %r: rate limited after retries exhausted: %s", req.question, exc)
+        logger.warning("query org_id=%s (%d-char question): rate limited after retries exhausted: %s", org_id, len(req.question), exc)
+        _audit_failed_search(conn, org_id, 429, retrieved)
         raise HTTPException(
             status_code=429,
             detail="The service is currently rate-limited. Please try again shortly.",
         ) from exc
     except (openai.APITimeoutError, openai.APIConnectionError) as exc:
         logger.error(
-            "query %r: upstream timeout/connection failure after retries exhausted: %s",
-            req.question,
+            "query org_id=%s (%d-char question): upstream timeout/connection failure after retries exhausted: %s",
+            org_id,
+            len(req.question),
             exc,
         )
+        _audit_failed_search(conn, org_id, 504, retrieved)
         raise HTTPException(
             status_code=504,
             detail="The request to the language model timed out. Please try again.",
@@ -168,19 +216,36 @@ def query(
         # request on THIS app's side, etc) — a config/programming problem
         # on this app's side, not the end user's; generic message,
         # full detail logged server-side only.
-        logger.error("query %r: unexpected OpenAI error: %s", req.question, exc)
+        logger.error("query org_id=%s (%d-char question): unexpected OpenAI error: %s", org_id, len(req.question), exc)
+        _audit_failed_search(conn, org_id, 500, retrieved)
+        raise HTTPException(
+            status_code=500,
+            detail="An internal error occurred. Please try again later.",
+        ) from exc
+    except psycopg.Error as exc:
+        # Before the catch-all: logger.exception's traceback would print the
+        # error's DETAIL line (DECISIONS #193).
+        logger.error("query org_id=%s (%d-char question): database error: %s", org_id, len(req.question), exc_summary(exc))
+        _audit_failed_search(conn, org_id, 500, retrieved)
         raise HTTPException(
             status_code=500,
             detail="An internal error occurred. Please try again later.",
         ) from exc
     except Exception:
-        logger.exception("query %r: unexpected error", req.question)
+        logger.exception("query org_id=%s (%d-char question): unexpected error", org_id, len(req.question))
+        _audit_failed_search(conn, org_id, 500, retrieved)
         raise HTTPException(
             status_code=500,
             detail="An internal error occurred. Please try again later.",
         )
 
-    citations = _lookup_citations(conn, result.generation.citations)
+    retrieved_ids = [c.chunk_id for c in result.retrieval.chunks]
+    try:
+        citations = _lookup_citations(conn, result.generation.citations, org_id)
+        _audit_search(conn, org_id, retrieved_ids, result.generation.not_in_corpus, outcome="answered")
+        conn.commit()
+    except Exception as audit_exc:
+        _raise_audit_failure(conn, org_id, audit_exc, retrieved_ids)
     return QueryResponse(
         answer=result.generation.answer,
         citations=citations,
@@ -188,7 +253,70 @@ def query(
     )
 
 
-def _lookup_citations(conn, chunk_ids: tuple[str, ...]) -> list[Citation]:
+def _audit_search(conn, org_id: UUID, chunk_ids, not_in_corpus: bool, *, outcome: str) -> None:
+    """`query.search` audit row (Phase C layer C3, DECISIONS #181/§15's
+    named payload, plus `outcome`). Written for EVERY search attempt that
+    got past the org check, failed ones included: a failure after
+    retrieval has still read org content and may have sent it to the model
+    provider. The question text is deliberately NOT stored
+    (data-minimization judgment call: a question may contain draft
+    content). `chunk_ids` is the RETRIEVED set (DECISIONS #187): every
+    chunk this search read and handed to the model provider, cited or
+    not, in retrieval rank order. Not the cited set: that would under-
+    record what left the database. object_id is a fresh UUID per search:
+    there is no persistent search object to point at.
+
+    outcome: "answered", "ungrounded", or the HTTP status of a refusal."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT audit_write('query.search', 'search', %s, %s, %s)",
+            (
+                str(uuid.uuid4()),
+                org_id,
+                Jsonb(
+                    {
+                        "org_id": str(org_id),
+                        "chunk_ids": list(chunk_ids),
+                        "not_in_corpus": not_in_corpus,
+                        "outcome": outcome,
+                    }
+                ),
+            ),
+        )
+
+
+def _audit_failed_search(conn, org_id: UUID, status_code: int, chunk_ids=()) -> None:
+    """Best-effort audit for a search that is already being refused with an
+    error: no content goes back to the caller either way, so a failure here
+    is logged loudly rather than replacing the original error."""
+    try:
+        conn.rollback()
+        _audit_search(conn, org_id, chunk_ids, not_in_corpus=False, outcome=str(status_code))
+        conn.commit()
+    except Exception as exc:
+        logger.error("query org_id=%s: failed to audit a refused search (%d): %s", org_id, status_code, exc_summary(exc))
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def _raise_audit_failure(conn, org_id: UUID, exc: Exception, chunk_ids):
+    """Fail closed: no answer leaves without its audit row. Same generic
+    500 shape as every other error in this module.
+
+    Retrieval already read `chunk_ids` and sent them to the model provider,
+    so the withheld search still gets a best-effort `outcome="500"` row
+    (DECISIONS #187); if that write fails too, it is only logged."""
+    logger.error("query org_id=%s: audit/citation write failed, withholding answer: %s", org_id, exc_summary(exc))
+    _audit_failed_search(conn, org_id, 500, chunk_ids)
+    raise HTTPException(
+        status_code=500,
+        detail="An internal error occurred. Please try again later.",
+    ) from exc
+
+
+def _lookup_citations(conn, chunk_ids: tuple[str, ...], org_id: UUID) -> list[Citation]:
     """Looks up full attribution for each cited chunk_id so the client
     gets it in one round-trip (orchestrator's directive) rather than a
     bare chunk_id list. Preserves `chunk_ids`' own order (the model's
@@ -198,9 +326,14 @@ def _lookup_citations(conn, chunk_ids: tuple[str, ...]) -> list[Citation]:
         return []
 
     placeholders = ", ".join(["%s"] * len(chunk_ids))
-    sql = f"SELECT {', '.join(_CITATION_COLUMNS)} FROM chunks WHERE chunk_id IN ({placeholders})"
+    # Same single-org filter as retrieval (C4): the cited ids came from this
+    # org's pool, and the lookup can't widen past it either.
+    sql = (
+        f"SELECT {', '.join(_CITATION_COLUMNS)} FROM chunks "
+        f"WHERE org_id = %s AND chunk_id IN ({placeholders})"
+    )
     with conn.cursor() as cur:
-        cur.execute(sql, tuple(chunk_ids))
+        cur.execute(sql, (org_id, *chunk_ids))
         rows = cur.fetchall()
 
     by_chunk_id = {row[0]: row for row in rows}

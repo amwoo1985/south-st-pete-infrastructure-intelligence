@@ -432,6 +432,13 @@ def _build_user_message(query: str, chunks: Sequence[RetrievedChunk]) -> str:
     return f"QUESTION:\n{query}\n\nREFERENCE MATERIAL:\n{reference_material}\n"
 
 
+def _loggable_labels(labels, valid_chunk_ids) -> list[str]:
+    """Citation labels are model output. A real retrieved chunk_id is an
+    identifier and safe to log; anything else may quote the org's documents
+    (e.g. a dict with a "quote"), so it's replaced (DECISIONS #193)."""
+    return [label if label in valid_chunk_ids else "<not a retrieved chunk_id>" for label in labels]
+
+
 def generate_answer(
     client: openai.OpenAI,
     query: str,
@@ -484,10 +491,9 @@ def generate_answer(
     """
     if not chunks:
         logger.info(
-            "retrieve() returned zero chunks above threshold for query "
-            "%r — skipping the generation call entirely (see module "
-            "docstring's not-in-corpus short-circuit)",
-            query,
+            "retrieve() returned zero chunks above threshold — skipping "
+            "the generation call entirely (see module docstring's "
+            "not-in-corpus short-circuit)"
         )
         return GenerationResult(
             answer=NOT_IN_CORPUS_ANSWER,
@@ -499,6 +505,7 @@ def generate_answer(
             completion_tokens=None,
         )
 
+    retrieved_ids = {chunk.chunk_id for chunk in chunks}
     messages = [
         {"role": "system", "content": GENERATION_SYSTEM_PROMPT},
         {"role": "user", "content": _build_user_message(query, chunks)},
@@ -558,22 +565,20 @@ def generate_answer(
             if grounding_attempt >= max_grounding_attempts:
                 logger.error(
                     "generation stayed ungrounded after %d grounding "
-                    "attempt(s) for query %r — giving up: %s",
+                    "attempt(s) — giving up: %s",
                     grounding_attempt,
-                    query,
-                    exc,
+                    _loggable_labels([label for label, _ in exc.rejected], retrieved_ids),
                 )
                 raise
             rejection_lines = "\n".join(
                 f"- chunk_id={cid}: {reason}" for cid, reason in exc.rejected
             ) or "- (no citations were returned at all)"
             logger.warning(
-                "grounding attempt %d/%d failed for query %r, retrying "
-                "with corrective feedback naming the rejected citation(s): %s",
+                "grounding attempt %d/%d failed, retrying with corrective "
+                "feedback naming the rejected citation(s): %s",
                 grounding_attempt,
                 max_grounding_attempts,
-                query,
-                exc.rejected,
+                _loggable_labels([label for label, _ in exc.rejected], retrieved_ids),
             )
             messages = messages + [
                 {"role": "assistant", "content": response.choices[0].message.content},
@@ -674,7 +679,7 @@ def _validate_and_build_result(
             "content-supported) — dropped, never passed through as real "
             "citations: %s",
             len(dropped),
-            dropped,
+            _loggable_labels(dropped, valid_chunk_ids),
         )
 
     # Enforce the other direction of the same contract (rag-review pass,

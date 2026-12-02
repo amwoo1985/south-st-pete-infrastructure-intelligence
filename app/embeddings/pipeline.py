@@ -5,7 +5,8 @@ OpenAI (app/embeddings/client.py).
 Idempotency (DECISIONS #58, #71): `Chunk.chunk_id` — a stable sha256 over
 the chunk's own identity parts, never its text — is the pre-check key.
 Before ever calling the paid embeddings API for a chunk, this module
-checks whether that chunk_id already has a row in `chunks`. If so, the
+checks whether that chunk_id already has a row in `chunks` for the same
+org (the primary key is (org_id, chunk_id) since migration 0011, #192). If so, the
 chunk is skipped entirely: no API call, no write. This is what makes a
 re-run over an unchanged corpus free (.claude/rules/deploy.md's
 idempotency-key-and-pre-check-before-any-external-write rule).
@@ -32,8 +33,8 @@ now two-step, not one-step:
   3. chunk_id has a row AND its stored content_hash differs -> RE-EMBED
      (a real, paid API call — but only because the text genuinely
      changed) and UPDATE the existing row in place via the same
-     `INSERT ... ON CONFLICT DO UPDATE` used for a brand-new row (same
-     chunk_id, new chunk_text/embedding/content_hash/embedded_at) — never
+     `INSERT ... ON CONFLICT (org_id, chunk_id) DO UPDATE` used for a
+     brand-new row (same org_id and chunk_id, new chunk_text/embedding/content_hash/embedded_at) — never
      a second, duplicate row.
 
 Write ordering, and why there is no "cleanup" step here (DECISIONS #71):
@@ -69,6 +70,7 @@ import psycopg
 from app.chunking.base import Chunk
 from app.db.schema import CHUNK_COLUMNS
 from app.embeddings.client import EMBEDDING_MODEL, get_embedding
+from app.log_safety import exc_summary
 
 logger = logging.getLogger("embeddings.pipeline")
 
@@ -98,7 +100,7 @@ def compute_content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def chunk_already_embedded(conn: psycopg.Connection, chunk_id: str) -> bool:
+def chunk_already_embedded(conn: psycopg.Connection, org_id: str, chunk_id: str) -> bool:
     """Pure existence probe: does this chunk_id have a row at all? As of
     DECISIONS #154 this has no production caller (tests/db/test_pipeline.py
     is the only remaining user) — kept as a small, honestly-named public
@@ -111,11 +113,13 @@ def chunk_already_embedded(conn: psycopg.Connection, chunk_id: str) -> bool:
     existence, to tell "truly unchanged" apart from "same identity,
     changed text.\""""
     with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM chunks WHERE chunk_id = %s", (chunk_id,))
+        # Scoped to the org like the primary key (#192): a privileged or
+        # multi-org session must not get a cross-org existence answer.
+        cur.execute("SELECT 1 FROM chunks WHERE org_id = %s AND chunk_id = %s", (str(org_id), chunk_id))
         return cur.fetchone() is not None
 
 
-def _existing_content_hash(conn: psycopg.Connection, chunk_id: str) -> tuple[bool, str | None]:
+def _existing_content_hash(conn: psycopg.Connection, org_id: str, chunk_id: str) -> tuple[bool, str | None]:
     """Pre-check (DECISIONS #154): returns (row_exists, stored_content_hash).
     `stored_content_hash` can itself be None even when `row_exists` is True
     — a real, transient mid-migration state (a row written before the
@@ -125,7 +129,10 @@ def _existing_content_hash(conn: psycopg.Connection, chunk_id: str) -> tuple[boo
     special case — it converges to a correct, populated content_hash the
     next time this chunk_id is processed either way."""
     with conn.cursor() as cur:
-        cur.execute("SELECT content_hash FROM chunks WHERE chunk_id = %s", (chunk_id,))
+        # Scoped like the primary key (org_id, chunk_id) (migration 0011, #192).
+        cur.execute(
+            "SELECT content_hash FROM chunks WHERE org_id = %s AND chunk_id = %s", (str(org_id), chunk_id)
+        )
         row = cur.fetchone()
     if row is None:
         return False, None
@@ -135,7 +142,7 @@ def _existing_content_hash(conn: psycopg.Connection, chunk_id: str) -> tuple[boo
 _INSERT_SQL = f"""
 INSERT INTO chunks ({", ".join(CHUNK_COLUMNS)})
 VALUES ({", ".join(["%s"] * len(CHUNK_COLUMNS))})
-ON CONFLICT (chunk_id) DO UPDATE SET
+ON CONFLICT (org_id, chunk_id) DO UPDATE SET
     doc_type = EXCLUDED.doc_type,
     chunk_text = EXCLUDED.chunk_text,
     content_hash = EXCLUDED.content_hash,
@@ -149,6 +156,14 @@ ON CONFLICT (chunk_id) DO UPDATE SET
     embedding_model = EXCLUDED.embedding_model,
     embedded_at = EXCLUDED.embedded_at
 """
+# org_id/document_id are deliberately NOT in the UPDATE SET above: org_id
+# is half the conflict target (the primary key is (org_id, chunk_id) since
+# migration 0011, DECISIONS #192), and both are identity/tenant tags, not
+# content. chunk_id's own hash input also folds in org_id
+# (app/chunking/uploaded_document.py, migration 0007/DECISIONS #181), so two
+# orgs never compute the same chunk_id for real content; document_id stays stable
+# across a retry too (app/api/documents.py's upsert reuses the same
+# documents row for a given (org_id, file_hash), never a fresh one).
 
 
 def _insert_chunk_row(
@@ -158,10 +173,14 @@ def _insert_chunk_row(
     embedding_model: str,
     embedded_at: datetime,
     content_hash: str,
+    org_id: str,
+    document_id: str,
 ) -> None:
     values = (
         chunk.chunk_id,
         chunk.doc_type,
+        org_id,
+        document_id,
         chunk.text,
         content_hash,
         chunk.section_label,
@@ -183,9 +202,21 @@ def embed_and_insert_chunk(
     client: openai.OpenAI,
     chunk: Chunk,
     *,
+    org_id: str,
+    document_id: str,
     commit: bool = True,
 ) -> ChunkOutcome:
-    """Embeds and upserts one Chunk. Returns "skipped" without any API call
+    """Embeds and upserts one Chunk. `org_id`/`document_id` (Phase C layer
+    C3, DECISIONS #181) are required, no default — every row in `chunks`
+    carries a tenant and a parent document since migration 0007, and
+    nothing here guesses either value on the caller's behalf. They are
+    NOT fields on `Chunk` itself (app/chunking/base.py is left
+    unchanged): `Chunk` is this codebase's one shared representation
+    across every chunker, and only the uploaded-document path currently
+    produces organization-scoped content, so the tenant tag is threaded
+    as an explicit parameter at the embedding-insert boundary instead of
+    widening a dataclass every future chunker would then have to satisfy
+    too. Returns "skipped" without any API call
     if chunk_id already has a row AND its stored content_hash matches this
     chunk's current text (DECISIONS #154). Returns "inserted" on success
     for a brand-new chunk_id, or "updated" on success for an existing
@@ -211,12 +242,23 @@ def embed_and_insert_chunk(
     unblocked, the second caller's own `_existing_content_hash` check
     correctly sees the row (and content_hash) the first caller just
     committed, and skips.
+
+    Key (Phase C layer C5, DECISIONS #181): 64-bit hashtextextended over
+    (org_id, chunk_id), not the 32-bit hashtext(chunk_id) it used to be.
+    The lock is held across the embedding API call, so another org that
+    found a 32-bit collision with one of this org's chunk keys (hashtext is
+    public, and ~2^32 tries is cheap) could see this org's in-flight upload
+    as a slowdown of its own. At 64 bits, with org_id in the input, aiming
+    a collision is no longer practical.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", (chunk.chunk_id,))
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s || ':' || %s, 0))",
+            (str(org_id), chunk.chunk_id),
+        )
 
     new_content_hash = compute_content_hash(chunk.text)
-    row_exists, stored_content_hash = _existing_content_hash(conn, chunk.chunk_id)
+    row_exists, stored_content_hash = _existing_content_hash(conn, org_id, chunk.chunk_id)
 
     if row_exists and stored_content_hash == new_content_hash:
         if commit:
@@ -244,6 +286,8 @@ def embed_and_insert_chunk(
             EMBEDDING_MODEL,
             datetime.now(timezone.utc),
             new_content_hash,
+            org_id,
+            document_id,
         )
         if commit:
             conn.commit()
@@ -257,13 +301,13 @@ def embed_and_insert_chunk(
             logger.error(
                 "rollback failed after insert failure for chunk_id=%s: %s",
                 chunk.chunk_id,
-                rollback_exc,
+                exc_summary(rollback_exc),
             )
         logger.error(
             "DB insert failed for chunk_id=%s after a successful (already-"
             "billed) embed call: %s",
             chunk.chunk_id,
-            exc,
+            exc_summary(exc),
         )
         raise
 
@@ -274,6 +318,9 @@ def embed_and_insert_chunks(
     conn: psycopg.Connection,
     client: openai.OpenAI,
     chunks: Iterable[Chunk],
+    *,
+    org_id: str,
+    document_id: str,
 ) -> PipelineResult:
     """Batch version: processes every chunk, continuing past individual
     failures (logged, counted) rather than letting one bad chunk abort an
@@ -301,7 +348,9 @@ def embed_and_insert_chunks(
 
     for chunk in chunks:
         try:
-            outcome = embed_and_insert_chunk(conn, client, chunk)
+            outcome = embed_and_insert_chunk(
+                conn, client, chunk, org_id=org_id, document_id=document_id
+            )
         except (psycopg.OperationalError, psycopg.InterfaceError):
             # Connection-level failure (dropped connection, server gone
             # away, etc) — NOT a per-chunk problem. Every remaining chunk

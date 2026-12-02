@@ -17,9 +17,12 @@ Query flow (`retrieve()`):
      codebase; a rate limit retries with backoff, a bad request raises
      immediately, model output is shape-validated before it's ever used).
   2. Pull a generous CANDIDATE_POOL_SIZE nearest-neighbor set from
-     pgvector via cosine distance (`<=>`, matching the HNSW index's
-     vector_cosine_ops — DECISIONS #71, same operator
-     scripts/validate_retrieval.py already uses). This LIMIT is a
+     pgvector via cosine distance (`<=>` — DECISIONS #71), from ONE
+     organization's
+     chunks only (Phase C layer C4, DECISIONS #181 answer #2). The org
+     filter runs BEFORE ranking, as an exact scan over that org's rows,
+     never through the HNSW index — see _CANDIDATES_SQL below for the
+     measured reason. This LIMIT is a
      pragmatic bound on how many rows are even worth examining, NOT the
      relevance decision itself — accept/reject is threshold + dedup +
      token budget, never "the first K by rank" (rag.md's "never blind
@@ -63,6 +66,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
+from uuid import UUID
 
 import openai
 import psycopg
@@ -189,11 +193,28 @@ class RetrievalResult:
 # writing it. Flagged to the orchestrator; not fixed here since it's
 # app/db/connection.py's docstring, outside this file's diff, and
 # doesn't change any behavior this module relies on).
-_SELECT_SQL = (
-    f"SELECT {', '.join(CHUNK_COLUMNS)}, "
-    "1 - (embedding <=> %s::vector) AS similarity "
-    "FROM chunks WHERE embedding IS NOT NULL "
-    "ORDER BY embedding <=> %s::vector LIMIT %s"
+#
+# Org-scoped, filter-before-rank (Phase C layer C4, DECISIONS #181, design
+# §3.2). The MATERIALIZED CTE is a planner fence: the outer ORDER BY ranks
+# the CTE's rows, not the table, so the HNSW index can never be chosen for
+# this query, however large `chunks` grows. That is deliberate: with the
+# HNSW index, the org filter is applied after the index scan, and a small
+# org among many gets a near-empty pool (measured, pgvector 0.8.6: recall@40
+# of 0.039 at ef_search=40 — migration 0009's header has the numbers). The
+# inner WHERE restricts the exact sort to one org's rows; chunks_org_id_idx
+# (0009) lets the planner find them without scanning other orgs' rows when
+# that's cheaper, but whether it uses the index is the planner's call.
+# chunk_id breaks distance ties, so identical embeddings (the same text in
+# two documents) rank, dedup and fill the last pool slot the same way on
+# every run. RLS (0008) still applies underneath as the second
+# layer; this explicit filter is what keeps a person who administers
+# several orgs to exactly the one in the request.
+_CANDIDATES_SQL = (
+    "WITH org_chunks AS MATERIALIZED ("
+    f"SELECT {', '.join(CHUNK_COLUMNS)}, embedding <=> %s::vector AS distance "
+    "FROM chunks WHERE org_id = %s AND embedding IS NOT NULL"
+    f") SELECT {', '.join(CHUNK_COLUMNS)}, 1 - distance AS similarity "
+    "FROM org_chunks ORDER BY distance, chunk_id LIMIT %s"
 )
 
 _COLUMN_INDEX: dict[str, int] = {name: i for i, name in enumerate(CHUNK_COLUMNS)}
@@ -212,18 +233,42 @@ def _dot(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
+def _single_org_id(org_id) -> UUID:
+    """Exactly one org per search (DECISIONS #181 answer #2): a UUID or
+    its string form. A list, tuple, None or anything else raises — there is
+    no pooled or all-orgs mode to fall back to."""
+    if isinstance(org_id, UUID):
+        return org_id
+    if isinstance(org_id, str):
+        return UUID(org_id)
+    raise TypeError(f"retrieve() needs exactly one org_id (UUID or str), got {type(org_id).__name__}")
+
+
+def fetch_candidates(conn: psycopg.Connection, query_vector, org_id, candidate_pool_size: int) -> list[tuple]:
+    """The raw, ranked candidate pool for one org: CHUNK_COLUMNS plus a
+    trailing similarity, most similar first. Split out of retrieve() so the
+    org-isolation and recall tests can check the pool itself, before
+    threshold/dedup/budget."""
+    with conn.cursor() as cur:
+        cur.execute(_CANDIDATES_SQL, (query_vector, _single_org_id(org_id), candidate_pool_size))
+        return cur.fetchall()
+
+
 def retrieve(
     conn: psycopg.Connection,
     client: openai.OpenAI,
     query: str,
     *,
+    org_id: UUID | str,
     threshold: float = RELEVANCE_THRESHOLD,
     dedup_threshold: float = DEDUP_SIMILARITY_THRESHOLD,
     candidate_pool_size: int = CANDIDATE_POOL_SIZE,
     max_context_tokens: int = MAX_CONTEXT_TOKENS,
 ) -> RetrievalResult:
     """Embeds `query`, runs pgvector cosine similarity search over
-    `chunks`, and returns the threshold-filtered, deduplicated, token-
+    ONE org's `chunks` (`org_id`, required, no default — forgetting it is a
+    TypeError, never an unscoped search), and returns the
+    threshold-filtered, deduplicated, token-
     budgeted survivors with full citation data intact.
 
     Raises whatever `get_embedding()` raises (a rate limit/timeout/
@@ -236,11 +281,11 @@ def retrieve(
     app/embeddings/pipeline.py's treatment of connection-level DB
     failures as not-a-per-item problem).
     """
+    # Validated before the embedding call, so a bad org_id never costs an
+    # API request.
+    org_id = _single_org_id(org_id)
     query_vector = get_embedding(client, query)
-
-    with conn.cursor() as cur:
-        cur.execute(_SELECT_SQL, (query_vector, query_vector, candidate_pool_size))
-        rows = cur.fetchall()
+    rows = fetch_candidates(conn, query_vector, org_id, candidate_pool_size)
 
     candidates_considered = len(rows)
 
@@ -277,13 +322,12 @@ def retrieve(
         if selected and running_tokens + estimated_tokens > max_context_tokens:
             logger.info(
                 "token budget reached at %d/%d surviving chunk(s) (~%d/%d "
-                "tokens) for query %r — remaining above-threshold chunks "
-                "not included this call",
+                "tokens) — remaining above-threshold chunks not included "
+                "this call",
                 len(selected),
                 len(kept_rows),
                 running_tokens,
                 max_context_tokens,
-                query,
             )
             break
         running_tokens += estimated_tokens
