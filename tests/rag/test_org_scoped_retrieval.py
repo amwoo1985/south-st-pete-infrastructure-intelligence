@@ -210,6 +210,8 @@ def test_candidate_query_never_uses_the_hnsw_index(corpus, settings):
         conn.rollback()
         assert "chunks_embedding_hnsw_idx" not in plan, plan
         if settings != "default":
-            assert "chunks_org_id_idx" in plan, plan
+            # Either org_id-led index will do: 0009's, or the (org_id,
+            # chunk_id) primary key since 0011 (#192).
+            assert "chunks_org_id_idx" in plan or "chunks_pkey" in plan, plan
     finally:
         conn.close()

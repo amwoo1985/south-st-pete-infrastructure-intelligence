@@ -71,7 +71,7 @@ def _make_chunk(identity_suffix: str, text: str = "some real chunk text") -> Chu
 
 
 def test_chunk_already_embedded_false_for_unseen_chunk_id(tenant):
-    assert chunk_already_embedded(tenant.conn, "does-not-exist") is False
+    assert chunk_already_embedded(tenant.conn, tenant.org_id, "does-not-exist") is False
 
 
 def test_embed_and_insert_chunk_skips_and_makes_no_api_call_when_chunk_id_exists(tenant):
@@ -218,7 +218,7 @@ def test_embed_and_insert_chunk_reembeds_a_row_with_null_content_hash_even_if_te
 
     monkeypatch.setattr(
         "app.embeddings.pipeline._existing_content_hash",
-        lambda conn, chunk_id: (True, None),
+        lambda conn, org_id, chunk_id: (True, None),
     )
 
     client = _fake_client(return_value=_fake_response(_valid_embedding()))
@@ -403,7 +403,7 @@ def test_db_failure_after_successful_embed_rolls_back_and_reraises_original(tena
         cur.execute("SELECT 1")
         assert cur.fetchone() == (1,)
 
-    assert chunk_already_embedded(tenant.conn, chunk.chunk_id) is False
+    assert chunk_already_embedded(tenant.conn, tenant.org_id, chunk.chunk_id) is False
 
 
 def test_rollback_failure_does_not_mask_the_original_error(tenant, monkeypatch):
@@ -459,9 +459,9 @@ def test_embed_and_insert_chunks_batch_continues_past_one_failure(tenant):
         assert result.failed_chunk_ids == (bad_chunk.chunk_id,)
         assert result.total == 3
 
-        assert chunk_already_embedded(tenant.conn, good_chunk_1.chunk_id) is True
-        assert chunk_already_embedded(tenant.conn, good_chunk_2.chunk_id) is True
-        assert chunk_already_embedded(tenant.conn, bad_chunk.chunk_id) is False
+        assert chunk_already_embedded(tenant.conn, tenant.org_id, good_chunk_1.chunk_id) is True
+        assert chunk_already_embedded(tenant.conn, tenant.org_id, good_chunk_2.chunk_id) is True
+        assert chunk_already_embedded(tenant.conn, tenant.org_id, bad_chunk.chunk_id) is False
     finally:
         # Batch calls commit per-chunk (default commit=True) — clean up the
         # two real commits this test made, since the `tenant` fixture's own

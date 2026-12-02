@@ -315,7 +315,7 @@ def upload_document(
         # file_hash arriving close together can both read "no completed
         # row yet" and both upsert-and-schedule a background task — a
         # real double embedding-API charge, not just a redundant DB
-        # write (chunk_id ON CONFLICT already made the write side safe).
+        # write ((org_id, chunk_id) ON CONFLICT already made the write side safe).
         # Transaction-scoped: a second request for the same (org_id,
         # file_hash) blocks here until the first's transaction commits, then reads
         # whatever state the first one just left behind. Keyed on

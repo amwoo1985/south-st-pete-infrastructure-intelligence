@@ -2326,7 +2326,7 @@ Date: 2026-11-30
 - 0010 first refuses to run if any chunk is already filed under another org's document, rather than failing on a raw error that prints both ids.
 - A trigger makes `chunks.document_id` immutable, like 0008 did for `org_id` (same system-job escape hatch). The pipeline's upsert never sets it, so no app path changes.
 - Not added: a composite index on `chunks (document_id, org_id)`. Deleting a document checks chunks through 0009's `org_id` index plus a filter, and no app path deletes documents today.
-- **Still open, not closed by 0010:** `chunks`' primary key is `chunk_id` alone, and `chunk_id` is computed from the org, the file and the chunk's position. A probe with direct SQL that knows another org's `org_id` and holds a candidate file can compute its chunk ids and test, through a duplicate-key or RLS error, whether that org uploaded it. Fix: primary key `(org_id, chunk_id)` with `ON CONFLICT (org_id, chunk_id)`. Logged as a follow-up, not done here.
+- **Still open, not closed by 0010:** `chunks`' primary key is `chunk_id` alone, and `chunk_id` is computed from the org, the file and the chunk's position. A probe with direct SQL that knows another org's `org_id` and holds a candidate file can compute its chunk ids and test, through a duplicate-key or RLS error, whether that org uploaded it. Fix: primary key `(org_id, chunk_id)` with `ON CONFLICT (org_id, chunk_id)`. Logged as a follow-up, not done here. **Closed by 0011 (#192).**
 Why: whole-branch review L1. Defence in depth for the same isolation Phase C exists for.
 Date: 2026-12-01
 
@@ -2337,4 +2337,16 @@ Date: 2026-12-01
 - No other route is `async def`; `lifespan` is the only async function in `app/api`.
 - **Remaining, smaller risk:** the threadpool (anyio's default, 40 threads) is shared by every sync route and sync dependency, `get_auth_context` and `/health` included. About 40 same-org duplicate uploads waiting at once would still starve the worker. That takes an org admin flooding their own uploads, and the lock is held only for the first upload's short transaction (embedding runs later, in the background), so it's accepted at this scale. If it ever matters, a `SET LOCAL lock_timeout` before the lock would bound the wait (not tested here).
 Why: whole-branch review L3.
+Date: 2026-12-01
+
+## #192 — `chunks`' primary key is `(org_id, chunk_id)` (migration 0011)
+
+#190 left this open. With `chunk_id` alone as the key, uniqueness was checked across every org, and that check ignores RLS. `chunk_id` is computed from the org, the file and the chunk's position, so a probe with direct SQL that knew another org's `org_id` and held a candidate file could compute its chunk ids, insert one under its own org, and read the error as "that org uploaded this file". A plain insert got a duplicate-key error; the app's upsert got an RLS error on the other org's row. Tests reproduced both before the fix.
+- 0011 makes the primary key `(org_id, chunk_id)`. Another org's `chunk_id` is now just a free id: the insert succeeds exactly like a random one, and the other org's row is untouched. Inside one org, `chunk_id` is still unique.
+- The upsert's conflict target is `(org_id, chunk_id)`, and the content-hash pre-check looks up by both, matching the key.
+- 0011 can't fail on existing rows: unique `chunk_id` implies unique `(org_id, chunk_id)`. Nothing references `chunks`' key. It rebuilds the key under a brief table lock; at this size that's fast.
+- Not done: dropping 0009's `chunks_org_id_idx`, which the new key now makes redundant. Separate decision. The retrieval plan test accepts either index, so dropping it won't break that test.
+- **Forward-only.** After 0011 an older build's `ON CONFLICT (chunk_id)` has no matching key, so its chunk writes fail. The startup schema check already refuses to run an older build against a newer database; rolling back means restoring the database, not just redeploying the old image.
+- `chunk_already_embedded` (no production caller, #154) also takes `org_id` now, so a privileged or multi-org session can't get a cross-org existence answer from it.
+Why: whole-branch review MED-2.
 Date: 2026-12-01

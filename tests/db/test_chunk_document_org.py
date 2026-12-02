@@ -1,6 +1,7 @@
 """Migration 0010 (whole-branch review L1, DECISIONS #190): a chunk's
 document must belong to the chunk's own org, and a chunk never moves to
-another document. Run on real app_runtime logins, so RLS is on and only
+another document. Migration 0011 (MED-2, #192): chunk_id is unique per
+org, not across orgs. Run on real app_runtime logins, so RLS is on and only
 the constraint itself can be what refuses."""
 
 from __future__ import annotations
@@ -14,10 +15,10 @@ import pytest
 from app.db.schema import CHUNK_COLUMNS
 
 
-def _chunk(org_id, document_id, chunk_id=None):
+def _chunk(org_id, document_id, chunk_id=None, text="t", content_hash="h"):
     v = {
         "chunk_id": chunk_id or "l1-" + uuid.uuid4().hex[:20], "doc_type": "uploaded_document",
-        "org_id": org_id, "document_id": document_id, "chunk_text": "t", "content_hash": "h",
+        "org_id": org_id, "document_id": document_id, "chunk_text": text, "content_hash": content_hash,
         "section_label": None, "source_url": "upload://x", "published_date": None,
         "retrieval_timestamp": datetime.now(timezone.utc), "start_seconds": None, "end_seconds": None,
         "embedding": None, "embedding_model": None, "embedded_at": None,
@@ -212,3 +213,64 @@ def test_documents_org_id_trigger_still_guards_privileged_sessions(tenant, other
         priv.rollback()
     finally:
         priv.close()
+
+
+# --- 0011: chunks' primary key is (org_id, chunk_id) (MED-2, #192) -----------
+
+
+def _commit_chunk(t):
+    """Commits a chunk in t's org as t's own admin; returns its chunk_id."""
+    chunk_id, row = _chunk(t.org_id, t.document_id, text="owner's text", content_hash="owner-hash")
+    conn = t.runtime_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_INSERT, row)
+        conn.commit()
+    finally:
+        conn.close()
+    return chunk_id
+
+
+@pytest.mark.parametrize("sql", ["insert", "upsert"])
+def test_another_orgs_chunk_id_is_just_a_free_id(tenant, other_tenant, sql):
+    # The oracle: A's admin writes B's real chunk_id under A's own org. It
+    # used to fail (duplicate key; through the upsert, an RLS error on B's
+    # row) while a random id succeeded. Now both succeed identically, and
+    # B's row is untouched.
+    from app.embeddings.pipeline import _INSERT_SQL
+
+    statement = _INSERT if sql == "insert" else _INSERT_SQL
+    b_chunk = _commit_chunk(other_tenant)
+    conn = tenant.runtime_connection()
+    try:
+        for candidate in (b_chunk, "free-" + uuid.uuid4().hex):
+            _, row = _chunk(tenant.org_id, tenant.document_id, chunk_id=candidate)
+            with conn.cursor() as cur:
+                cur.execute(statement, row)
+                assert cur.rowcount == 1
+            conn.rollback()
+    finally:
+        conn.close()
+
+    with other_tenant.conn.cursor() as cur:
+        cur.execute(
+            "SELECT org_id, document_id, chunk_text, content_hash FROM chunks WHERE chunk_id = %s", (b_chunk,)
+        )
+        # A's rows carry "t"/"h"; B's own values prove A never wrote B's row.
+        assert cur.fetchall() == [
+            (uuid.UUID(other_tenant.org_id), uuid.UUID(other_tenant.document_id), "owner's text", "owner-hash")
+        ]
+
+
+def test_chunk_id_is_still_unique_within_an_org(tenant):
+    # Positive control: the key still bites inside one org.
+    a_chunk = _commit_chunk(tenant)
+    conn = tenant.runtime_connection()
+    try:
+        _, row = _chunk(tenant.org_id, tenant.document_id, chunk_id=a_chunk)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with conn.cursor() as cur:
+                cur.execute(_INSERT, row)
+        conn.rollback()
+    finally:
+        conn.close()
